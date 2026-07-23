@@ -5,8 +5,8 @@ use bevy::render::RenderPlugin;
 use bevy::render::mesh::{PrimitiveTopology, Indices};
 use bevy::pbr::PbrPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
-use bevy::winit::{WinitPlugin, WakeUp};
-use bevy::render::texture::ImagePlugin;
+use bevy::winit::WinitPlugin;
+use bevy::image::ImagePlugin;
 use bevy::window::{WindowPlugin, Window, PresentMode};
 use bevy::a11y::AccessibilityPlugin;
 use bevy::scene::ScenePlugin;
@@ -27,7 +27,7 @@ fn main() {
             },
             AccessibilityPlugin,
             InputPlugin::default(),
-            WinitPlugin::<WakeUp>::default(),
+            WinitPlugin::default(),
             TransformPlugin,
             RenderPlugin::default(),
             ImagePlugin::default(),

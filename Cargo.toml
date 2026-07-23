@@ -78,7 +78,7 @@ path = "examples/egui_bevy.rs"
 anyhow = "1.0"
 ash = "0.38.0"
 ash-window = "0.13"
-bevy = { version = "0.16.1", features = [
+bevy = { version = "0.19", features = [
     "accesskit_unix", 
     "x11",
     "jpeg",
@@ -87,7 +87,7 @@ bevy = { version = "0.16.1", features = [
     "webp",
     "hdr",
     "ktx2",
-    "zstd",
+    "zstd_rust",
     "serialize",
     "tonemapping_luts",
     "smaa_luts",
@@ -105,6 +105,7 @@ tri-mesh = "0.5.0"
 itertools = "0.13.0"
 fastrand = "2.3.0"
 tracing-subscriber = "0.3.19"
-egui = "0.32"
+egui = "0.35"
+egui_legacy = { package = "egui", version = "0.32" }
 egui-ash-renderer = "0.9"
-bevy_egui = "0.36"
+bevy_egui = "0.41"

@@ -19,12 +19,25 @@ My [colony simulation game](https://www.youtube.com/watch?v=xsxvuzM5Oyg), which 
 
 ## Setup
 
-1. Follow [Bevy setup instructions](https://bevy.org/learn/quick-start/getting-started/setup/) for Windows or Linux (this project is setup for Linux).
+### Linux (Debian/Ubuntu)
 
-    If you choose not to install the alternative linker specified in [.cargo/config.toml](.cargo/config.toml) (mold for Linux, lld for Windows), then delete [.cargo/config.toml](.cargo/config.toml). This might make compilation much slower.
+Instale as dependências nativas:
 
-2. Install Vulkan SDK
-3. Install glslc or glslangValidator to compile shaders (only needed if you're modifying the shaders)
+```bash
+sudo apt update
+sudo apt install build-essential clang pkg-config libudev-dev libasound2-dev libvulkan-dev vulkan-tools
+```
+
+O projeto usa Rust `nightly` (definido em [rust-toolchain.toml](rust-toolchain.toml)); instale-o com `rustup toolchain install nightly` se necessário. O linker padrão é `clang`; `mold` não é necessário.
+
+Compile e execute o exemplo básico:
+
+```bash
+cargo build --release --example triangle
+cargo run --release --example triangle
+```
+
+Instale `glslc` ou `glslangValidator` somente ao modificar shaders.
 
 #### For Windows Users Only:
 

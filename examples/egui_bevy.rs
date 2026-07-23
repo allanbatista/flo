@@ -3,9 +3,14 @@ use vulkan_bevy_renderer::fps_logger::FpsLogger;
 use bevy::asset::{AssetPlugin, RenderAssetUsages};
 use bevy::render::RenderPlugin;
 use bevy::pbr::PbrPlugin;
+use bevy::mesh::MeshPlugin;
+use bevy::light::LightPlugin;
+use bevy::gizmos::GizmoPlugin;
+use bevy::camera::CameraPlugin;
+use bevy::gltf::GltfPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
-use bevy::winit::{WinitPlugin, WakeUp};
-use bevy::render::texture::ImagePlugin;
+use bevy::winit::WinitPlugin;
+use bevy::image::ImagePlugin;
 use bevy::window::{WindowPlugin, Window, PresentMode};
 use bevy::a11y::AccessibilityPlugin;
 use bevy::scene::ScenePlugin;
@@ -27,13 +32,15 @@ fn main() {
             },
             AccessibilityPlugin,
             InputPlugin::default(),
-            WinitPlugin::<WakeUp>::default(),
+            WinitPlugin::default(),
             TransformPlugin,
+            CameraPlugin,
+            LightPlugin,
             RenderPlugin::default(),
             ImagePlugin::default(),
             CorePipelinePlugin::default(),
             ScenePlugin,
-            PbrPlugin::default(),
+            (MeshPlugin, GltfPlugin::default(), PbrPlugin::default(), GizmoPlugin),
             EguiPlugin::default(),
         ))
         .init_resource::<UiState>()

@@ -5,8 +5,8 @@ use bevy::prelude::*;
 use bevy::window::{WindowPlugin, Window, PresentMode};
 use bevy::gltf::Gltf;
 use bevy::animation::{AnimationPlayer, graph::{AnimationGraph, AnimationGraphHandle, AnimationNodeIndex}};
-use bevy::pbr::DirectionalLightShadowMap;
-use bevy::scene::SceneInstanceReady;
+use bevy::light::DirectionalLightShadowMap;
+use bevy::world_serialization::{WorldAssetRoot, WorldInstanceReady};
 
 use vulkan_bevy_renderer::fps_logger::FpsLogger;
 
@@ -34,7 +34,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Mannequin Animation Example (Bevy Renderer)".into(),
-                resolution: (800., 600.).into(),
+                resolution: (800, 600).into(),
                 present_mode: PresentMode::Immediate, // Disable vsync
                 ..default()
             }),
@@ -74,14 +74,14 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 10000.0,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::PI / 4.0)),
     ));
     
     // Add some ambient light
-    commands.insert_resource(AmbientLight {
+    commands.insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
         brightness: 500.0,
         affects_lightmapped_meshes: false,
@@ -144,7 +144,7 @@ fn check_gltf_loaded(
                     
                     for (i, pos) in positions.iter().enumerate() {
                         commands.spawn((
-                            SceneRoot(gltf.scenes[0].clone()),
+                            WorldAssetRoot(gltf.scenes[0].clone()),
                             Transform::from_translation(*pos),
                             Mannequin,
                             Name::new(format!("Mannequin_{}", i)),
@@ -155,7 +155,7 @@ fn check_gltf_loaded(
                 } else {
                     // Spawn single mannequin at origin
                     commands.spawn((
-                        SceneRoot(gltf.scenes[0].clone()),
+                        WorldAssetRoot(gltf.scenes[0].clone()),
                         Transform::default(),
                         Mannequin,
                         Name::new("Mannequin"),
@@ -171,13 +171,13 @@ fn check_gltf_loaded(
 }
 
 fn setup_animation(
-    trigger: Trigger<SceneInstanceReady>,
+    trigger: On<WorldInstanceReady>,
     animations: Res<Animations>,
     mut commands: Commands,
     children_query: Query<&Children>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
-    let entity = trigger.target();
+    let entity = trigger.event_target();
     println!("Scene instance ready for entity {:?}", entity);
     
     // Iterate through all descendants of the spawned scene

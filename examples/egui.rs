@@ -2,6 +2,7 @@ use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
 use bevy::math::{Mat4, Vec3};
 use bevy::input::mouse::{MouseButton, MouseMotion, MouseWheel};
+use egui_legacy as egui;
 
 use vulkan_bevy_renderer::{
     setup_bevy_app, 
@@ -43,8 +44,8 @@ fn collect_egui_input(
     mut egui_input: ResMut<EguiInputState>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mouse_button_input: Res<ButtonInput<MouseButton>>,
-    _mouse_motion_events: EventReader<MouseMotion>,
-    mut mouse_wheel_events: EventReader<MouseWheel>,
+    _mouse_motion_events: MessageReader<MouseMotion>,
+    mut mouse_wheel_events: MessageReader<MouseWheel>,
     keyboard_input: Res<ButtonInput<KeyCode>>,
 ) {
     // Clear previous frame's events

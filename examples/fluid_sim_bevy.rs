@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use bevy::render::render_resource::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
+use bevy::shader::ShaderRef;
 use bevy::asset::{Asset, RenderAssetUsages};
 use bevy::pbr::{MaterialPlugin, Material, wireframe::WireframePlugin};
 use vulkan_bevy_renderer::fps_logger::FpsLogger;
@@ -32,7 +33,7 @@ fn animate_water_mesh(
     query: Query<(&WaterMesh, &WaterData)>,
 ) {
     for (water_mesh, water_data) in query.iter() {
-        if let Some(mesh) = meshes.get_mut(&water_mesh.handle) {
+        if let Some(mut mesh) = meshes.get_mut(&water_mesh.handle) {
             // Update positions
             if let Some(vertex_attr) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
                 if let bevy::render::mesh::VertexAttributeValues::Float32x3(positions) = vertex_attr {
@@ -273,7 +274,7 @@ fn update_water_material(
     
     // Update all water materials
     for material_handle in water_query.iter() {
-        if let Some(material) = water_materials.get_mut(&material_handle.0) {
+        if let Some(mut material) = water_materials.get_mut(&material_handle.0) {
             material.time = time.elapsed_secs();
             material.camera_position = camera_position;
             material.resolution = resolution;
@@ -295,7 +296,7 @@ fn update_sky_material(
     
     // Update all sky materials
     for material_handle in sky_query.iter() {
-        if let Some(material) = sky_materials.get_mut(&material_handle.0) {
+        if let Some(mut material) = sky_materials.get_mut(&material_handle.0) {
             material.camera_position = camera_position;
         }
     }
@@ -575,7 +576,7 @@ fn setup(
     // Directional light
     commands.spawn((
         DirectionalLight {
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             illuminance: 10000.0,
             ..default()
         },

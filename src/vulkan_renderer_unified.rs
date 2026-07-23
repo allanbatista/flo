@@ -2,6 +2,7 @@ use ash::vk;
 use bevy::prelude::*;
 use bevy::window::RawHandleWrapperHolder;
 use bevy::math::{Mat4, Vec3};
+use egui_legacy as egui;
 use std::mem;
 use memoffset::offset_of;
 use crate::vulkan_common::*;

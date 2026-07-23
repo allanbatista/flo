@@ -2,10 +2,10 @@ use bevy::prelude::*;
 use vulkan_bevy_renderer::fps_logger::FpsLogger;
 use bevy::asset::{AssetPlugin, RenderAssetUsages};
 use bevy::render::RenderPlugin;
-use bevy::render::texture::ImagePlugin;
+use bevy::image::ImagePlugin;
 use bevy::pbr::PbrPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
-use bevy::winit::{WinitPlugin, WakeUp};
+use bevy::winit::WinitPlugin;
 use bevy::window::{WindowPlugin, Window, PresentMode};
 use bevy::a11y::AccessibilityPlugin;
 use bevy::scene::ScenePlugin;
@@ -26,7 +26,7 @@ fn main() {
             },
             AccessibilityPlugin,
             InputPlugin::default(),
-            WinitPlugin::<WakeUp>::default(),
+            WinitPlugin::default(),
             TransformPlugin,
             RenderPlugin::default(),
             ImagePlugin::default(),

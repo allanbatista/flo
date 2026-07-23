@@ -468,7 +468,7 @@ fn render_frame(
     // Use the camera transform from the camera entity
     if let Ok(camera_transform) = camera_query.single() {
         // Calculate view-projection matrix
-        let view_matrix = camera_transform.compute_matrix().inverse();
+        let view_matrix = camera_transform.to_matrix().inverse();
         let aspect_ratio = 1920.0 / 1080.0; // TODO: Get from window
         let fov = std::f32::consts::PI / 3.0;
         let near = 0.1;

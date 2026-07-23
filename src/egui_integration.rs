@@ -1,5 +1,6 @@
 use ash::vk;
 use bevy::prelude::*;
+use egui_legacy as egui;
 use egui_ash_renderer::{Renderer, Options};
 
 pub struct EguiIntegration {

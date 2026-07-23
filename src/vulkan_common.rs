@@ -117,6 +117,7 @@ pub fn create_swapchain(
     physical_device: vk::PhysicalDevice,
     swapchain_loader: &khr::swapchain::Device,
     indices: &QueueFamilyIndices,
+    preferred_extent: vk::Extent2D,
 ) -> Result<(vk::SwapchainKHR, Vec<vk::Image>, vk::Format, vk::Extent2D), Box<dyn std::error::Error>> {
     let capabilities = unsafe {
         surface_loader.get_physical_device_surface_capabilities(physical_device, surface)?
@@ -145,8 +146,25 @@ pub fn create_swapchain(
         .unwrap_or(&vk::PresentModeKHR::FIFO);
     
     println!("Selected present mode: {:?}", present_mode);
-    
-    let extent = capabilities.current_extent;
+
+    // UINT32_MAX means the surface size is not fixed; the app must choose (common on X11).
+    // Using it as-is requests a ~4B×4B swapchain and fails with ERROR_OUT_OF_HOST_MEMORY.
+    let extent = if capabilities.current_extent.width != u32::MAX
+        && capabilities.current_extent.height != u32::MAX
+    {
+        capabilities.current_extent
+    } else {
+        vk::Extent2D {
+            width: preferred_extent.width.clamp(
+                capabilities.min_image_extent.width,
+                capabilities.max_image_extent.width,
+            ),
+            height: preferred_extent.height.clamp(
+                capabilities.min_image_extent.height,
+                capabilities.max_image_extent.height,
+            ),
+        }
+    };
     
     let image_count = (capabilities.min_image_count + 1).min(
         if capabilities.max_image_count > 0 { capabilities.max_image_count } else { u32::MAX }
@@ -859,6 +877,22 @@ impl VulkanCore {
         handle_wrapper: &RawHandleWrapperHolder,
         with_depth: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Matches setup_bevy_app default; used only when surface current_extent is UINT32_MAX.
+        Self::new_with_extent(
+            handle_wrapper,
+            with_depth,
+            vk::Extent2D {
+                width: 2560,
+                height: 1440,
+            },
+        )
+    }
+
+    pub fn new_with_extent(
+        handle_wrapper: &RawHandleWrapperHolder,
+        with_depth: bool,
+        preferred_extent: vk::Extent2D,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let entry = unsafe { Entry::load() }.expect("Failed to load Vulkan entry");
         
         let raw_handle = handle_wrapper.0.lock().unwrap();
@@ -910,7 +944,15 @@ impl VulkanCore {
         
         let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
         let (swapchain, swapchain_images, swapchain_format, swapchain_extent) = 
-            create_swapchain(&instance, &surface_loader, surface, physical_device, &swapchain_loader, &indices)?;
+            create_swapchain(
+                &instance,
+                &surface_loader,
+                surface,
+                physical_device,
+                &swapchain_loader,
+                &indices,
+                preferred_extent,
+            )?;
         let swapchain_image_views = create_image_views(&device, &swapchain_images, swapchain_format)?;
         
         let (depth_image, depth_image_memory, depth_image_view) = if with_depth {

@@ -20,14 +20,18 @@ use bevy::window::{WindowPlugin, Window};
 use bevy::asset::{AssetPlugin, };
 use bevy::gltf::{GltfPlugin};
 use bevy::render::RenderPlugin;
-use bevy::render::texture::ImagePlugin;
+use bevy::image::ImagePlugin;
 use bevy::render::settings::WgpuSettings;
 use bevy::pbr::PbrPlugin;
+use bevy::mesh::MeshPlugin;
+use bevy::light::LightPlugin;
+use bevy::gizmos::GizmoPlugin;
+use bevy::camera::CameraPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
 use bevy::scene::ScenePlugin;
 use bevy::transform::TransformPlugin;
 use bevy::animation::AnimationPlugin;
-use bevy::winit::{WinitPlugin, WakeUp};
+use bevy::winit::WinitPlugin;
 use bevy::a11y::AccessibilityPlugin;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::KeyboardFocusLost;
@@ -41,22 +45,24 @@ pub fn setup_bevy_app_with_window(width: f32, height: f32, title: &str) -> App {
 
     let mut app = App::new();
     app
-        .add_event::<KeyboardFocusLost>()
+        .add_message::<KeyboardFocusLost>()
         .add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
             WindowPlugin {
                 primary_window: Some(Window {
                     title: title.to_string(),
-                    resolution: (width, height).into(),
+                    resolution: (width as u32, height as u32).into(),
                     ..default()
                 }),
                 ..default()
             },
             AccessibilityPlugin,
             InputPlugin::default(),
-            WinitPlugin::<WakeUp>::default(),
+            WinitPlugin::default(),
             TransformPlugin,
+            CameraPlugin,
+            LightPlugin,
             RenderPlugin {
                 render_creation: WgpuSettings {
                     backends: None,
@@ -67,9 +73,8 @@ pub fn setup_bevy_app_with_window(width: f32, height: f32, title: &str) -> App {
             },
             ImagePlugin::default(),
             CorePipelinePlugin::default(),
-            PbrPlugin::default(),
+            (MeshPlugin, GltfPlugin::default(), PbrPlugin::default(), GizmoPlugin),
             ScenePlugin,
-            GltfPlugin::default(),
             AnimationPlugin,
         ));
 

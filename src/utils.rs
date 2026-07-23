@@ -124,7 +124,7 @@ pub fn extract_mesh_data(
                     for (i, joint_entity) in skinned.joints.iter().enumerate() {
                         if let Ok(transform) = transform_query.get(*joint_entity) {
                             if i < mesh_data.joint_matrices.len() {
-                                let world_transform = transform.compute_matrix();
+                                let world_transform = transform.to_matrix();
                                 
                                 // Apply inverse bind pose if available
                                 let final_matrix = if let Some(inverse_bindposes) = inverse_bindposes {

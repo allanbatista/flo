@@ -6,14 +6,14 @@ use bevy::window::{PrimaryWindow, RawHandleWrapperHolder, WindowPlugin, Window};
 use bevy::asset::{AssetPlugin, LoadState};
 use bevy::gltf::{Gltf, GltfPlugin};
 use bevy::render::RenderPlugin;
-use bevy::render::texture::ImagePlugin;
+use bevy::image::ImagePlugin;
 use bevy::render::settings::WgpuSettings;
 use bevy::pbr::PbrPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
-use bevy::scene::ScenePlugin;
+use bevy::world_serialization::WorldSerializationPlugin;
 use bevy::transform::TransformPlugin;
 use bevy::animation::{AnimationPlugin, AnimationPlayer};
-use bevy::winit::{WinitPlugin, WakeUp};
+use bevy::winit::WinitPlugin;
 use bevy::a11y::AccessibilityPlugin;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::KeyboardFocusLost;
@@ -37,21 +37,21 @@ struct VulkanRendererResource {
 
 fn main() {
     App::new()
-        .add_event::<KeyboardFocusLost>()
+        .add_message::<KeyboardFocusLost>()
         .add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
             WindowPlugin {
                 primary_window: Some(Window {
                     title: "Mannequin Animation Example".into(),
-                    resolution: (800., 600.).into(),
+                    resolution: (800, 600).into(),
                     ..default()
                 }),
                 ..default()
             },
             AccessibilityPlugin,
             InputPlugin::default(),
-            WinitPlugin::<WakeUp>::default(),
+            WinitPlugin::default(),
             TransformPlugin,
             RenderPlugin {
                 render_creation: WgpuSettings {
@@ -64,7 +64,7 @@ fn main() {
             ImagePlugin::default(),
             CorePipelinePlugin::default(),
             PbrPlugin::default(),
-            ScenePlugin,
+            WorldSerializationPlugin,
             GltfPlugin::default(),
             AnimationPlugin,
         ))
@@ -121,7 +121,7 @@ fn check_gltf_loaded(
                 // Spawn the first scene which contains the skinned mesh
                 if !gltf.scenes.is_empty() {
                     commands.spawn((
-                        SceneRoot(gltf.scenes[0].clone()),
+                        WorldAssetRoot(gltf.scenes[0].clone()),
                         AnimationPlayer::default(),
                     ));
                     mannequin_gltf.scene_spawned = true;

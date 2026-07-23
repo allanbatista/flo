@@ -5,18 +5,19 @@ use bevy::render::RenderPlugin;
 use bevy::pbr::PbrPlugin;
 use bevy::gltf::GltfPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
-use bevy::winit::{WinitPlugin, WakeUp};
-use bevy::render::texture::ImagePlugin;
+use bevy::winit::WinitPlugin;
+use bevy::image::ImagePlugin;
 use bevy::window::{WindowPlugin, Window, PresentMode};
 use bevy::a11y::AccessibilityPlugin;
 use bevy::scene::ScenePlugin;
+use bevy::world_serialization::WorldAssetRoot;
 use bevy::transform::TransformPlugin;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::KeyboardFocusLost;
 
 fn main() {
     App::new()
-        .add_event::<KeyboardFocusLost>()
+        .add_message::<KeyboardFocusLost>()
         .add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
@@ -29,7 +30,7 @@ fn main() {
             },
             AccessibilityPlugin,
             InputPlugin::default(),
-            WinitPlugin::<WakeUp>::default(),
+            WinitPlugin::default(),
             TransformPlugin,
             RenderPlugin::default(),
             ImagePlugin::default(),
@@ -54,7 +55,7 @@ fn setup(
     
     // Spawn the GLB file as a scene
     commands.spawn((
-        SceneRoot(asset_server.load("red_grapes_wjbgdiz_low.glb#Scene0")),
+        WorldAssetRoot(asset_server.load("red_grapes_wjbgdiz_low.glb#Scene0")),
         Transform::from_xyz(0.0, 0.0, 0.0),
         Grapes,
     ));
@@ -71,7 +72,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 30000.0,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -45.0_f32.to_radians(), 45.0_f32.to_radians(), 0.0)),
