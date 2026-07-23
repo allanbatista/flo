@@ -1333,7 +1333,17 @@ impl PipelineBuilder {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let vert_shader_code = std::fs::read(vert_shader_path)?;
         let frag_shader_code = std::fs::read(frag_shader_path)?;
-        
+        Self::from_bytes(device, vert_shader_code, frag_shader_code, extent, render_pass)
+    }
+
+    /// SPIR-V given directly (embedded shaders — no files at runtime).
+    pub fn from_bytes(
+        device: ash::Device,
+        vert_shader_code: Vec<u8>,
+        frag_shader_code: Vec<u8>,
+        extent: vk::Extent2D,
+        render_pass: vk::RenderPass,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             device,
             vert_shader_code,

@@ -20,6 +20,16 @@ use crate::util::constants::CLEAR_COLOR_DEFAULT;
 use super::flo_components::{FloDynamicMesh, FloSurface};
 use super::{resolve_backend, BackendKind, BackendPreference, RenderEngine};
 
+// Scene shaders embedded at compile time — host apps ship no shader files.
+#[cfg(feature = "vulkan")]
+const SCENE_VERT_SPV: &[u8] = include_bytes!("../../shaders/scene.vert.spv");
+#[cfg(feature = "vulkan")]
+const SCENE_FRAG_SPV: &[u8] = include_bytes!("../../shaders/scene.frag.spv");
+#[cfg(feature = "opengl")]
+const GL_SCENE_VERT: &str = include_str!("../../shaders/opengl/scene.vert");
+#[cfg(feature = "opengl")]
+const GL_SCENE_FRAG: &str = include_str!("../../shaders/opengl/scene.frag");
+
 // ---------------------------------------------------------------------------
 // Frame data
 // ---------------------------------------------------------------------------
@@ -797,10 +807,10 @@ impl VulkanScene {
         }
         let descriptor_set_layout = create_descriptor_set_layout(&core.device, &bindings)?;
 
-        let (solid_pipeline, solid_layout) = PipelineBuilder::new(
+        let (solid_pipeline, solid_layout) = PipelineBuilder::from_bytes(
             core.device.clone(),
-            "shaders/scene.vert.spv",
-            "shaders/scene.frag.spv",
+            SCENE_VERT_SPV.to_vec(),
+            SCENE_FRAG_SPV.to_vec(),
             core.swapchain_extent,
             core.render_pass,
         )?
@@ -816,10 +826,10 @@ impl VulkanScene {
         .with_alpha_blending(true)
         .build()?;
 
-        let (line_pipeline, line_layout) = PipelineBuilder::new(
+        let (line_pipeline, line_layout) = PipelineBuilder::from_bytes(
             core.device.clone(),
-            "shaders/scene.vert.spv",
-            "shaders/scene.frag.spv",
+            SCENE_VERT_SPV.to_vec(),
+            SCENE_FRAG_SPV.to_vec(),
             core.swapchain_extent,
             core.render_pass,
         )?
@@ -1326,7 +1336,7 @@ struct OpenGlScene {
 #[cfg(feature = "opengl")]
 use glow::HasContext;
 #[cfg(feature = "opengl")]
-use super::opengl::advanced::{create_context, load_program, upload_rgba_texture};
+use super::opengl::advanced::{create_context, upload_rgba_texture};
 
 #[cfg(feature = "opengl")]
 unsafe fn gl_setup_vertex_attribs(gl: &glow::Context) {
@@ -1351,11 +1361,13 @@ impl OpenGlScene {
         height: u32,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let ctx = create_context(window_handle, width, height)?;
-        let solid_program = load_program(
-            &ctx.gl,
-            "shaders/opengl/scene.vert",
-            "shaders/opengl/scene.frag",
-        )?;
+        let solid_program = unsafe {
+            super::opengl::shader::compile_program(
+                &ctx.gl,
+                &super::opengl::shader::expand_embedded(GL_SCENE_VERT)?,
+                &super::opengl::shader::expand_embedded(GL_SCENE_FRAG)?,
+            )?
+        };
         let (vao, vbo, ebo) = unsafe {
             let gl = &ctx.gl;
             let vao = gl.create_vertex_array().map_err(|e| e.to_string())?;

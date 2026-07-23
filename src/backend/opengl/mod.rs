@@ -3,6 +3,6 @@
 pub mod advanced;
 pub mod context;
 mod renderer;
-mod shader;
+pub(crate) mod shader;
 
 pub use renderer::OpenGlRenderer;
