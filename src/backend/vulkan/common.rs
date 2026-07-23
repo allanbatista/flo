@@ -1320,6 +1320,7 @@ pub struct PipelineBuilder {
     front_face: vk::FrontFace,
     polygon_mode: vk::PolygonMode,
     with_alpha_blending: bool,
+    topology: vk::PrimitiveTopology,
 }
 
 impl PipelineBuilder {
@@ -1348,7 +1349,13 @@ impl PipelineBuilder {
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,
             polygon_mode: vk::PolygonMode::FILL,
             with_alpha_blending: false,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
         })
+    }
+
+    pub fn with_topology(mut self, topology: vk::PrimitiveTopology) -> Self {
+        self.topology = topology;
+        self
     }
     
     pub fn with_vertex_input(
@@ -1420,7 +1427,7 @@ impl PipelineBuilder {
                 .vertex_attribute_descriptions(&self.vertex_attribute_descriptions);
             
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
+                .topology(self.topology)
                 .primitive_restart_enable(false);
             
             let viewport = vk::Viewport::default()

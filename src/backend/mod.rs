@@ -1,5 +1,6 @@
 //! Render backends: Vulkan (ash) and OpenGL (glow).
 
+pub mod flo_components;
 pub mod preference;
 pub mod renderer;
 pub mod scene_render;

@@ -65,8 +65,28 @@ impl Default for FloPlugin {
     }
 }
 
+/// Ensure Bevy finds `./assets` when the binary is run outside `cargo run`
+/// (without `CARGO_MANIFEST_DIR`, Bevy defaults to the executable's directory).
+fn ensure_asset_root() {
+    if std::env::var_os("BEVY_ASSET_ROOT").is_some() {
+        return;
+    }
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        // SAFETY: single-threaded init before AssetPlugin; same pattern as Bevy examples.
+        unsafe { std::env::set_var("BEVY_ASSET_ROOT", manifest) };
+        return;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("assets").is_dir() {
+            unsafe { std::env::set_var("BEVY_ASSET_ROOT", cwd) };
+        }
+    }
+}
+
 impl Plugin for FloPlugin {
     fn build(&self, app: &mut App) {
+        ensure_asset_root();
+
         let window = self.window.clone();
         let engine = self.engine;
         let backend = self.backend;

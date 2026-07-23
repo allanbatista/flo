@@ -1,11 +1,11 @@
 use flo::prelude::*;
+use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 use bevy::render::render_resource::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
 use bevy::shader::ShaderRef;
 use bevy::asset::{Asset, RenderAssetUsages};
 use bevy::pbr::{MaterialPlugin, Material, wireframe::WireframePlugin};
-use flo::fps_logger::FpsLogger;
-use flo::screenshot::auto_screenshot;
 
 const WATER_GRID_LEN: usize = 64;
 const GRAVITY: f32 = 10.;
@@ -567,6 +567,8 @@ fn setup(
         MeshMaterial3d(sky_material_handle),
         Transform::from_scale(Vec3::splat(0.95)), // Make slightly smaller to avoid z-fighting
         SkyDome,
+        // Flo path: WGSL sky material is not sampled; solid-ish sky color.
+        FloSurface::unlit([0.35, 0.55, 0.95, 1.0]),
     ));
 
     // Directional light
@@ -623,6 +625,8 @@ fn setup(
         Transform::default(),
         water_data,
         WaterMesh { handle: water_mesh_handle },
+        FloSurface::lit([0.1, 0.35, 0.85, 0.85]),
+        FloDynamicMesh,
         // Wireframe, // enable wireframe for debugging
     ));
 

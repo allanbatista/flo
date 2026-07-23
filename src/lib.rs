@@ -70,6 +70,7 @@ pub mod utils {
 
 // --- Public surface ---
 pub use plugin::{FloConfig, FloPlugin, FloWindowConfig};
+pub use backend::flo_components::{FloDynamicMesh, FloSurface};
 pub use backend::{
     engine_from_env, resolve_backend, BackendKind, BackendPreference, FloRenderer,
     FloSceneRenderer, RenderEngine,
@@ -81,8 +82,8 @@ pub use ash;
 /// Convenient imports for host apps and examples.
 pub mod prelude {
     pub use crate::{
-        BackendKind, BackendPreference, FloConfig, FloPlugin, FloRenderer, FloSceneRenderer,
-        FloWindowConfig, RenderEngine,
+        BackendKind, BackendPreference, FloConfig, FloDynamicMesh, FloPlugin, FloRenderer,
+        FloSceneRenderer, FloSurface, FloWindowConfig, RenderEngine,
     };
     pub use bevy::prelude::*;
     pub use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};

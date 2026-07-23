@@ -33,7 +33,18 @@ cargo run --release --example egui
 
 Examples only spawn Bevy ECS scenes + `FloPlugin`. Render choice lives in the plugin.
 
-**Parity (MVP):** `triangle` and `cube` share one scene; Flo uses Lambert/unlit approximation (not full PBR). Other examples run fully on `BACKEND=bevy`; Flo path grows per example.
+**Parity:** same Bevy scene for both engines. Flo approximates PBR with Lambert/unlit + base-color textures (not full metallic/roughness/tonemap).
+
+| Example | Flo extract |
+|---------|-------------|
+| triangle, cube | yes |
+| wireframe_cube | LineList |
+| grapes, grapes_1000, aula | Mesh3d + base_color_texture |
+| fluid_sim | walls textured; water/sky via `FloSurface` + `FloDynamicMesh` |
+| mannequin_animation | CPU skinning |
+| egui | 3D only on Flo; use `BACKEND=bevy` for bevy_egui UI |
+
+Set `BEVY_ASSET_ROOT` if assets fail to load when running the binary outside `cargo run`.
 
 ```toml
 # Cargo.toml (consumer)

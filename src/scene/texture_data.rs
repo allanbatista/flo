@@ -1,5 +1,6 @@
 //! CPU-side texture bytes (backend-agnostic).
 
+#[derive(Clone)]
 pub struct TextureData {
     pub pixels: Vec<u8>,
     pub width: u32,

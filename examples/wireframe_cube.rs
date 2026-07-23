@@ -21,7 +21,10 @@ fn setup(
     println!("Setting up wireframe cube scene...");
     
     // Create a wireframe cube mesh using lines
-    let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::RENDER_WORLD);
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::LineList,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
     
     let half_size = 1.0;
     
