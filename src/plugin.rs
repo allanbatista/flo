@@ -49,6 +49,45 @@ impl Default for FloWindowConfig {
     }
 }
 
+/// Render-only drop-in plugin for an **existing** Bevy app.
+///
+/// Keeps the host's `DefaultPlugins` intact; only wgpu drawing is disabled:
+///
+/// ```ignore
+/// App::new()
+///     .add_plugins(DefaultPlugins.set(RenderPlugin {
+///         render_creation: WgpuSettings { backends: None, ..default() }.into(),
+///         ..default()
+///     }))
+///     .add_plugins(FloRenderPlugin::default())
+///     .run();
+/// ```
+pub struct FloRenderPlugin {
+    /// GPU API (`FLO_BACKEND=auto|vulkan|opengl`).
+    pub backend: BackendPreference,
+}
+
+impl Default for FloRenderPlugin {
+    fn default() -> Self {
+        Self {
+            backend: preference_from_env(BackendPreference::Auto),
+        }
+    }
+}
+
+impl Plugin for FloRenderPlugin {
+    fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<FloConfig>() {
+            app.insert_resource(FloConfig {
+                engine: RenderEngine::Flo,
+                backend: self.backend,
+            });
+        }
+        app.add_systems(PostStartup, init_flo_scene_renderer)
+            .add_systems(Last, flo_render_scene);
+    }
+}
+
 /// Primary Bevy plugin: chooses Bevy wgpu vs Flo (Vulkan/OpenGL) via `BACKEND`.
 pub struct FloPlugin {
     /// `BACKEND=bevy|flo` (default flo).
@@ -183,8 +222,7 @@ impl Plugin for FloPlugin {
                         GizmoPlugin,
                     ),
                 ))
-                .add_systems(PostStartup, init_flo_scene_renderer)
-                .add_systems(Last, flo_render_scene);
+                .add_plugins(FloRenderPlugin { backend });
             }
         }
     }
