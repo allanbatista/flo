@@ -1342,6 +1342,9 @@ pub struct PipelineBuilder {
     polygon_mode: vk::PolygonMode,
     with_alpha_blending: bool,
     topology: vk::PrimitiveTopology,
+    color_attachment_count: u32,
+    /// (constant, slope) rasterizer depth bias — shadow passes.
+    depth_bias: Option<(f32, f32)>,
 }
 
 impl PipelineBuilder {
@@ -1383,7 +1386,21 @@ impl PipelineBuilder {
             polygon_mode: vk::PolygonMode::FILL,
             with_alpha_blending: false,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            color_attachment_count: 1,
+            depth_bias: None,
         })
+    }
+
+    /// 0 for depth-only passes (shadow maps).
+    pub fn with_color_attachment_count(mut self, count: u32) -> Self {
+        self.color_attachment_count = count;
+        self
+    }
+
+    /// Rasterizer depth bias (constant, slope) for shadow passes.
+    pub fn with_depth_bias(mut self, constant: f32, slope: f32) -> Self {
+        self.depth_bias = Some((constant, slope));
+        self
     }
 
     pub fn with_topology(mut self, topology: vk::PrimitiveTopology) -> Self {
@@ -1493,7 +1510,7 @@ impl PipelineBuilder {
                 .viewports(&viewports)
                 .scissors(&scissors);
             
-            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            let mut rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
                 .depth_clamp_enable(false)
                 .rasterizer_discard_enable(false)
                 .polygon_mode(self.polygon_mode)
@@ -1501,6 +1518,12 @@ impl PipelineBuilder {
                 .cull_mode(self.cull_mode)
                 .front_face(self.front_face)
                 .depth_bias_enable(false);
+            if let Some((constant, slope)) = self.depth_bias {
+                rasterizer = rasterizer
+                    .depth_bias_enable(true)
+                    .depth_bias_constant_factor(constant)
+                    .depth_bias_slope_factor(slope);
+            }
             
             let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
                 .sample_shading_enable(false)
@@ -1525,7 +1548,7 @@ impl PipelineBuilder {
             let attachments = [color_blend_attachment];
             let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
                 .logic_op_enable(false)
-                .attachments(&attachments);
+                .attachments(&attachments[..self.color_attachment_count as usize]);
             
             let depth_stencil = if self.with_depth_test {
                 vk::PipelineDepthStencilStateCreateInfo::default()

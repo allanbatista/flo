@@ -13,7 +13,10 @@
 use bevy::asset::AssetId;
 use bevy::camera::{Camera, Camera3d, ClearColor, ClearColorConfig, Exposure, Projection};
 use bytemuck::Zeroable;
-use bevy::light::{DirectionalLight, GlobalAmbientLight, PointLight, SpotLight};
+use bevy::light::{
+    CascadeShadowConfig, DirectionalLight, GlobalAmbientLight, NotShadowCaster,
+    NotShadowReceiver, PointLight, SpotLight,
+};
 use bevy::math::{Mat3, Mat4, Vec3, Vec4};
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::mesh::{Mesh3d, PrimitiveTopology};
@@ -34,12 +37,15 @@ use super::{resolve_backend, BackendKind, BackendPreference, RenderEngine};
 const SCENE_VERT_SPV: &[u8] = include_bytes!("../../shaders/scene.vert.spv");
 #[cfg(feature = "vulkan")]
 const SCENE_FRAG_SPV: &[u8] = include_bytes!("../../shaders/scene.frag.spv");
+#[cfg(feature = "vulkan")]
+const SHADOW_FRAG_SPV: &[u8] = include_bytes!("../../shaders/shadow.frag.spv");
 #[cfg(feature = "opengl")]
 const GL_SCENE_VERT: &str = include_str!("../../shaders/opengl/scene.vert");
 #[cfg(feature = "opengl")]
 const GL_SCENE_FRAG: &str = include_str!("../../shaders/opengl/scene.frag");
 
 pub const MAX_LIGHTS: usize = 16;
+pub const SHADOW_MAP_SIZE: u32 = 2048;
 
 // ---------------------------------------------------------------------------
 // Frame data (matches shaders/common/scene_frame.glsl, std140)
@@ -113,7 +119,7 @@ impl MaterialPush {
                 flags as f32,
                 mode,
                 if mat.double_sided { 1.0 } else { 0.0 },
-                0.0,
+                if mat.receive_shadows { 1.0 } else { 0.0 },
             ],
         }
     }
@@ -152,6 +158,9 @@ pub struct ResolvedMat {
     pub normal_id: Option<AssetId<Image>>,
     pub ao_id: Option<AssetId<Image>>,
     pub emissive_id: Option<AssetId<Image>>,
+    /// Entity-level: NotShadowCaster / NotShadowReceiver.
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
 }
 
 pub enum GroupSource {
@@ -170,6 +179,8 @@ pub struct DrawGroup {
 pub struct ExtractedFrame {
     pub frame: FrameData,
     pub clear_color: [f32; 4],
+    /// Run the directional shadow pass this frame.
+    pub has_shadow: bool,
     /// Opaque/mask groups first (instanced), then blend back-to-front.
     pub groups: Vec<DrawGroup>,
 }
@@ -206,7 +217,11 @@ impl GroupKey {
                 m.metallic.to_bits(),
                 m.reflectance.to_bits(),
             ],
-            bits: (m.unlit as u8) | ((m.double_sided as u8) << 1) | ((m.cull_back as u8) << 2),
+            bits: (m.unlit as u8)
+                | ((m.double_sided as u8) << 1)
+                | ((m.cull_back as u8) << 2)
+                | ((m.cast_shadows as u8) << 3)
+                | ((m.receive_shadows as u8) << 4),
             tex: [m.base_id, m.mr_id, m.normal_id, m.ao_id, m.emissive_id],
         }
     }
@@ -408,6 +423,8 @@ pub fn flo_render_scene(
         Option<&FloSurface>,
         Option<&FloDynamicMesh>,
         Option<&SkinnedMesh>,
+        Option<&NotShadowCaster>,
+        Option<&NotShadowReceiver>,
     )>,
     mesh_assets: Res<Assets<Mesh>>,
     materials: Res<Assets<StandardMaterial>>,
@@ -418,6 +435,7 @@ pub fn flo_render_scene(
         &DirectionalLight,
         &GlobalTransform,
         Option<&InheritedVisibility>,
+        Option<&CascadeShadowConfig>,
     )>,
     point_lights: Query<(&PointLight, &GlobalTransform, Option<&InheritedVisibility>)>,
     spot_lights: Query<(&SpotLight, &GlobalTransform, Option<&InheritedVisibility>)>,
@@ -454,6 +472,7 @@ pub fn flo_render_scene(
         renderer.render_extracted(&ExtractedFrame {
             frame: empty_frame(),
             clear_color: resolve_clear_color(None, clear_color.as_deref()),
+            has_shadow: false,
             groups: Vec::new(),
         });
         return;
@@ -476,14 +495,17 @@ pub fn flo_render_scene(
             format!("{total_lights} lights in scene; flo uses the first {MAX_LIGHTS}")
         });
     }
-    let (lights, n_lights) = extract_lights(&dir_lights, &point_lights, &spot_lights);
+    let (lights, n_lights, shadow) =
+        extract_lights(&dir_lights, &point_lights, &spot_lights, cam_tf, projection);
 
     let amb = ambient.as_deref().cloned().unwrap_or_default();
     let ac = amb.color.to_linear();
 
     let frame = FrameData {
         view_proj: view_proj.to_cols_array_2d(),
-        light_space: Mat4::IDENTITY.to_cols_array_2d(),
+        light_space: shadow
+            .map(|s| s.light_space.to_cols_array_2d())
+            .unwrap_or_else(|| Mat4::IDENTITY.to_cols_array_2d()),
         view_pos: [cam_pos.x, cam_pos.y, cam_pos.z, n_lights as f32],
         ambient_exposure: [
             ac.red * amb.brightness,
@@ -491,7 +513,16 @@ pub fn flo_render_scene(
             ac.blue * amb.brightness,
             exposure,
         ],
-        shadow_params: [0.0; 4],
+        shadow_params: shadow
+            .map(|s| {
+                [
+                    1.0,
+                    1.0 / SHADOW_MAP_SIZE as f32,
+                    s.depth_bias,
+                    s.normal_bias,
+                ]
+            })
+            .unwrap_or([0.0; 4]),
         lights,
     };
 
@@ -500,7 +531,7 @@ pub fn flo_render_scene(
     let mut opaque_index: HashMap<GroupKey, usize> = HashMap::new();
     let mut blend: Vec<(f32, DrawGroup)> = Vec::new();
 
-    for (mesh3d, tf, vis, mat3d, flo_surf, dynamic, skinned) in mesh_q.iter() {
+    for (mesh3d, tf, vis, mat3d, flo_surf, dynamic, skinned, no_cast, no_recv) in mesh_q.iter() {
         if let Some(v) = vis {
             if !v.get() {
                 continue;
@@ -521,7 +552,7 @@ pub fn flo_render_scene(
         };
 
         // Bevy parity: no known material → not rendered (still-loading handles too).
-        let Some(mat) = resolve_material(mat3d, flo_surf, &materials) else {
+        let Some(mut mat) = resolve_material(mat3d, flo_surf, &materials) else {
             if mat3d.is_none() && flo_surf.is_none() {
                 renderer.warn_once("no-material", || {
                     "Mesh3d without StandardMaterial/FloSurface is not rendered \
@@ -531,6 +562,8 @@ pub fn flo_render_scene(
             }
             continue;
         };
+        mat.cast_shadows = no_cast.is_none();
+        mat.receive_shadows = no_recv.is_none();
         renderer.ensure_material_images(&mat, &images);
 
         let id = mesh3d.0.id();
@@ -611,6 +644,7 @@ pub fn flo_render_scene(
     renderer.render_extracted(&ExtractedFrame {
         frame,
         clear_color: resolve_clear_color(Some(camera), clear_color.as_deref()),
+        has_shadow: shadow.is_some(),
         groups,
     });
 }
@@ -640,26 +674,107 @@ fn resolve_clear_color(camera: Option<&Camera>, res: Option<&ClearColor>) -> [f3
     [l.red, l.green, l.blue, 1.0]
 }
 
+#[derive(Clone, Copy)]
+struct ShadowInfo {
+    light_space: Mat4,
+    /// NDC-depth bias subtracted from the reference depth.
+    depth_bias: f32,
+    /// World-space offset along the surface normal.
+    normal_bias: f32,
+}
+
+/// Fit an orthographic light box around the camera frustum up to `max_dist`,
+/// snapped to shadow-map texels to avoid shimmer.
+fn directional_light_space(
+    light_tf: &GlobalTransform,
+    cam_tf: &GlobalTransform,
+    projection: Option<&Projection>,
+    max_dist: f32,
+) -> (Mat4, f32, f32) {
+    let (fov, aspect, near) = match projection {
+        Some(Projection::Perspective(p)) => (p.fov, p.aspect_ratio, p.near),
+        _ => (std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1),
+    };
+    let cam_pos = cam_tf.translation();
+    let f = cam_tf.forward().as_vec3();
+    let r = cam_tf.right().as_vec3();
+    let u = cam_tf.up().as_vec3();
+    let mut corners = [Vec3::ZERO; 8];
+    for (i, d) in [near.max(0.01), max_dist].iter().enumerate() {
+        let hh = (fov * 0.5).tan() * d;
+        let hw = hh * aspect;
+        let c = cam_pos + f * *d;
+        corners[i * 4] = c + r * hw + u * hh;
+        corners[i * 4 + 1] = c - r * hw + u * hh;
+        corners[i * 4 + 2] = c + r * hw - u * hh;
+        corners[i * 4 + 3] = c - r * hw - u * hh;
+    }
+    let centroid = corners.iter().sum::<Vec3>() / 8.0;
+    let to_light = (-light_tf.forward().as_vec3()).normalize_or_zero();
+    let up = if to_light.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let view = Mat4::look_at_rh(centroid + to_light * max_dist, centroid, up);
+
+    let mut min = Vec3::splat(f32::MAX);
+    let mut max = Vec3::splat(f32::MIN);
+    for c in corners {
+        let p = view.transform_point3(c);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    // Texel snap to stabilize edges while the camera moves.
+    let texel = (max.x - min.x).max(max.y - min.y) / SHADOW_MAP_SIZE as f32;
+    min.x = (min.x / texel).floor() * texel;
+    min.y = (min.y / texel).floor() * texel;
+    max.x = min.x + ((max.x - min.x) / texel).ceil() * texel;
+    max.y = min.y + ((max.y - min.y) / texel).ceil() * texel;
+
+    // Looking down -Z: visible depth range is [-max.z_far, -min.z].
+    // Pull the near plane back so casters behind the frustum still cast.
+    let z_near = (-max.z - 2.0 * max_dist).min(-max.z);
+    let z_far = -min.z + 1.0;
+    let proj = Mat4::orthographic_rh(min.x, max.x, min.y, max.y, z_near, z_far);
+    (proj * view, texel, z_far - z_near)
+}
+
+#[allow(clippy::type_complexity)]
 fn extract_lights(
     dir_lights: &Query<(
         &DirectionalLight,
         &GlobalTransform,
         Option<&InheritedVisibility>,
+        Option<&CascadeShadowConfig>,
     )>,
     point_lights: &Query<(&PointLight, &GlobalTransform, Option<&InheritedVisibility>)>,
     spot_lights: &Query<(&SpotLight, &GlobalTransform, Option<&InheritedVisibility>)>,
-) -> ([GpuLight; MAX_LIGHTS], usize) {
+    cam_tf: &GlobalTransform,
+    projection: Option<&Projection>,
+) -> ([GpuLight; MAX_LIGHTS], usize, Option<ShadowInfo>) {
     let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
     let mut n = 0;
+    let mut shadow = None;
     let visible =
         |vis: Option<&InheritedVisibility>| vis.map(|v| v.get()).unwrap_or(true);
 
-    for (light, tf, vis) in dir_lights.iter() {
+    for (light, tf, vis, cascades) in dir_lights.iter() {
         if n >= MAX_LIGHTS || !visible(vis) {
             continue;
         }
         let dir = (-tf.forward().as_vec3()).normalize_or_zero();
         let c = light.color.to_linear();
+        let casts = light.shadow_maps_enabled && shadow.is_none();
+        if casts {
+            let max_dist = cascades
+                .and_then(|c| c.bounds.last().copied())
+                .unwrap_or(20.0);
+            let (light_space, texel_world, depth_range) =
+                directional_light_space(tf, cam_tf, projection, max_dist);
+            shadow = Some(ShadowInfo {
+                light_space,
+                // Bevy biases are world-space; NDC depth spans depth_range.
+                depth_bias: light.shadow_depth_bias.max(0.02) / depth_range.max(0.001),
+                normal_bias: light.shadow_normal_bias * texel_world,
+            });
+        }
         lights[n] = GpuLight {
             pos_range: [0.0; 4],
             dir_type: [dir.x, dir.y, dir.z, 0.0],
@@ -667,7 +782,7 @@ fn extract_lights(
                 c.red * light.illuminance,
                 c.green * light.illuminance,
                 c.blue * light.illuminance,
-                0.0,
+                if casts { 1.0 } else { 0.0 },
             ],
             cone: [0.0; 4],
         };
@@ -720,7 +835,7 @@ fn extract_lights(
         n += 1;
     }
 
-    (lights, n)
+    (lights, n, shadow)
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +867,8 @@ fn resolve_material(
             normal_id: None,
             ao_id: None,
             emissive_id: None,
+            cast_shadows: true,
+            receive_shadows: true,
         });
     }
     let m = materials.get(&mat3d?.0)?;
@@ -777,6 +894,8 @@ fn resolve_material(
         normal_id: m.normal_map_texture.as_ref().map(|h| h.id()),
         ao_id: m.occlusion_texture.as_ref().map(|h| h.id()),
         emissive_id: m.emissive_texture.as_ref().map(|h| h.id()),
+        cast_shadows: true,
+        receive_shadows: true,
     })
 }
 
@@ -956,8 +1075,8 @@ use ash::vk;
 #[cfg(feature = "vulkan")]
 use super::vulkan::common::{
     allocate_descriptor_sets, create_buffer, create_descriptor_pool, create_descriptor_set_layout,
-    update_descriptor_sets_texture, update_descriptor_sets_uniform_buffer, PipelineBuilder,
-    VulkanCore,
+    find_memory_type, update_descriptor_sets_texture, update_descriptor_sets_uniform_buffer,
+    PipelineBuilder, VulkanCore,
 };
 #[cfg(feature = "vulkan")]
 use super::vulkan::texture::{create_texture_sampler, Texture};
@@ -1031,9 +1150,224 @@ impl StreamBuf {
     }
 }
 
+/// Directional shadow map resources (depth-only pass).
+#[cfg(feature = "vulkan")]
+struct VulkanShadow {
+    render_pass: vk::RenderPass,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+    framebuffer: vk::Framebuffer,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    ubos: Vec<StreamBuf>,
+    sets: Vec<vk::DescriptorSet>,
+}
+
+#[cfg(feature = "vulkan")]
+impl VulkanShadow {
+    fn new(
+        core: &VulkanCore,
+        frame_set_layout: vk::DescriptorSetLayout,
+        material_set_layout: vk::DescriptorSetLayout,
+        descriptor_pool: vk::DescriptorPool,
+        vertex_bindings: Vec<vk::VertexInputBindingDescription>,
+        vertex_attrs: Vec<vk::VertexInputAttributeDescription>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let device = &core.device;
+        let format = vk::Format::D32_SFLOAT;
+        let extent = vk::Extent2D {
+            width: SHADOW_MAP_SIZE,
+            height: SHADOW_MAP_SIZE,
+        };
+
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .format(format)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .samples(vk::SampleCountFlags::TYPE_1);
+        let image = unsafe { device.create_image(&image_info, None)? };
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(find_memory_type(
+                &core.instance,
+                core.physical_device,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?);
+        let memory = unsafe { device.allocate_memory(&alloc, None)? };
+        unsafe { device.bind_image_memory(image, memory, 0)? };
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { device.create_image_view(&view_info, None)? };
+
+        // PCF comparison sampler; border = lit outside the map.
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+            .border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE)
+            .compare_enable(true)
+            .compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        let sampler = unsafe { device.create_sampler(&sampler_info, None)? };
+
+        // Depth-only render pass, final layout ready for sampling.
+        let attachment = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        let depth_ref = vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .depth_stencil_attachment(&depth_ref);
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+                .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+                .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+        ];
+        let attachments = [attachment];
+        let subpasses = [subpass];
+        let rp_info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&dependencies);
+        let render_pass = unsafe { device.create_render_pass(&rp_info, None)? };
+
+        let views = [view];
+        let fb_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&views)
+            .width(extent.width)
+            .height(extent.height)
+            .layers(1);
+        let framebuffer = unsafe { device.create_framebuffer(&fb_info, None)? };
+
+        // The scene pass samples this map even before any shadow pass ran:
+        // move it out of UNDEFINED once.
+        {
+            use super::vulkan::texture::{begin_single_time_commands, end_single_time_commands};
+            let cb = begin_single_time_commands(device, core.command_pool)?;
+            let barrier = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                );
+            }
+            end_single_time_commands(device, core.command_pool, core.graphics_queue, cb)?;
+        }
+
+        // Same vertex shader/UBO as the scene; light matrix goes in view_proj.
+        let (pipeline, layout) = PipelineBuilder::from_bytes(
+            device.clone(),
+            SCENE_VERT_SPV.to_vec(),
+            SHADOW_FRAG_SPV.to_vec(),
+            extent,
+            render_pass,
+        )?
+        .with_vertex_input(vertex_bindings, vertex_attrs)
+        .with_descriptor_sets(vec![frame_set_layout, material_set_layout])
+        .with_depth_test(true)
+        .with_depth_compare(vk::CompareOp::LESS)
+        .with_cull_mode(vk::CullModeFlags::NONE)
+        .with_color_attachment_count(0)
+        .with_depth_bias(2.0, 2.5)
+        .with_topology(vk::PrimitiveTopology::TRIANGLE_LIST)
+        .build()?;
+
+        let ubo_size = std::mem::size_of::<FrameData>() as u64;
+        let mut ubos = Vec::new();
+        let mut sets = Vec::new();
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            let ubo = StreamBuf::new(core, ubo_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+            let set =
+                allocate_descriptor_sets(device, descriptor_pool, &[frame_set_layout])?[0];
+            update_descriptor_sets_uniform_buffer(device, set, ubo.buffer, ubo_size, 0);
+            // Binding 1 is statically unused by the shadow pipeline but kept valid.
+            update_descriptor_sets_shadow(device, set, view, sampler);
+            ubos.push(ubo);
+            sets.push(set);
+        }
+
+        Ok(Self {
+            render_pass,
+            image,
+            memory,
+            view,
+            sampler,
+            framebuffer,
+            pipeline,
+            layout,
+            ubos,
+            sets,
+        })
+    }
+}
+
 #[cfg(feature = "vulkan")]
 struct VulkanScene {
     core: VulkanCore,
+    shadow: VulkanShadow,
     // (pipeline, layout) variants: [opaque|blend] x [cull|nocull] + lines
     pipe_tri: [(vk::Pipeline, vk::PipelineLayout); 4],
     pipe_line: (vk::Pipeline, vk::PipelineLayout),
@@ -1050,6 +1384,26 @@ struct VulkanScene {
     tex_cache: HashMap<AssetId<Image>, Texture>,
     set_cache: HashMap<[Option<AssetId<Image>>; 5], vk::DescriptorSet>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, VulkanGpuMesh>,
+}
+
+/// Bind the shadow map (comparison sampler) at set 0 / binding 1.
+#[cfg(feature = "vulkan")]
+fn update_descriptor_sets_shadow(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+) {
+    let info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+        .image_view(view)
+        .sampler(sampler)];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(1)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&info);
+    unsafe { device.update_descriptor_sets(&[write], &[]) };
 }
 
 #[cfg(feature = "vulkan")]
@@ -1089,12 +1443,19 @@ impl VulkanScene {
             },
         )?;
 
-        // Set 0: frame UBO (vertex+fragment). Set 1: material textures.
-        let frame_bindings = vec![vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+        // Set 0: frame UBO + shadow map. Set 1: material textures.
+        let frame_bindings = vec![
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
         let frame_set_layout = create_descriptor_set_layout(&core.device, &frame_bindings)?;
 
         let mut mat_bindings = Vec::new();
@@ -1192,15 +1553,27 @@ impl VulkanScene {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 5 * 256,
+                descriptor_count: 5 * 256 + 4 * MAX_FRAMES_IN_FLIGHT as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
+                descriptor_count: 2 * MAX_FRAMES_IN_FLIGHT as u32,
             },
         ];
-        let descriptor_pool =
-            create_descriptor_pool(&core.device, 256 + MAX_FRAMES_IN_FLIGHT as u32, &pool_sizes)?;
+        let descriptor_pool = create_descriptor_pool(
+            &core.device,
+            256 + 2 * MAX_FRAMES_IN_FLIGHT as u32,
+            &pool_sizes,
+        )?;
+
+        let shadow = VulkanShadow::new(
+            &core,
+            frame_set_layout,
+            material_set_layout,
+            descriptor_pool,
+            vertex_bindings.clone(),
+            vertex_attrs.clone(),
+        )?;
 
         let ubo_size = std::mem::size_of::<FrameData>() as u64;
         let mut frame_ubos = Vec::new();
@@ -1213,6 +1586,7 @@ impl VulkanScene {
             let set =
                 allocate_descriptor_sets(&core.device, descriptor_pool, &[frame_set_layout])?[0];
             update_descriptor_sets_uniform_buffer(&core.device, set, ubo.buffer, ubo_size, 0);
+            update_descriptor_sets_shadow(&core.device, set, shadow.view, shadow.sampler);
             frame_ubos.push(ubo);
             frame_sets.push(set);
             instance_bufs.push(StreamBuf::new(
@@ -1234,6 +1608,7 @@ impl VulkanScene {
 
         Ok(Self {
             core,
+            shadow,
             pipe_tri,
             pipe_line,
             descriptor_pool,
@@ -1429,6 +1804,18 @@ impl VulkanScene {
         }
 
         self.frame_ubos[slot].upload(&self.core, bytemuck::bytes_of(&frame.frame));
+        if frame.has_shadow {
+            // Shadow pass renders with the light matrix as view_proj,
+            // y-flipped like the main Vulkan projection.
+            let mut sframe = frame.frame;
+            let mut ls = Mat4::from_cols_array_2d(&frame.frame.light_space);
+            ls.x_axis.y = -ls.x_axis.y;
+            ls.y_axis.y = -ls.y_axis.y;
+            ls.z_axis.y = -ls.z_axis.y;
+            ls.w_axis.y = -ls.w_axis.y;
+            sframe.view_proj = ls.to_cols_array_2d();
+            self.shadow.ubos[slot].upload(&self.core, bytemuck::bytes_of(&sframe));
+        }
 
         let cb = self.core.command_buffers[image_index as usize];
         let fb = self.core.framebuffers[image_index as usize];
@@ -1439,6 +1826,80 @@ impl VulkanScene {
                 .device
                 .begin_command_buffer(cb, &begin_info)
                 .expect("begin cb");
+
+            if frame.has_shadow {
+                let sp_clear = [vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                }];
+                let sp_info = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.shadow.render_pass)
+                    .framebuffer(self.shadow.framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: SHADOW_MAP_SIZE,
+                            height: SHADOW_MAP_SIZE,
+                        },
+                    })
+                    .clear_values(&sp_clear);
+                self.core
+                    .device
+                    .cmd_begin_render_pass(cb, &sp_info, vk::SubpassContents::INLINE);
+                self.core.device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.shadow.pipeline,
+                );
+                self.core.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.shadow.layout,
+                    0,
+                    &[self.shadow.sets[slot]],
+                    &[],
+                );
+                for (gi, g) in frame.groups.iter().enumerate() {
+                    if !g.mat.cast_shadows || g.topology != DrawTopology::Triangles {
+                        continue;
+                    }
+                    let (vb, ib, i_first, i_count) = match &g.source {
+                        GroupSource::Static { mesh, .. } => {
+                            let Some(gpu) = self.gpu_mesh_cache.get(mesh) else {
+                                continue;
+                            };
+                            (gpu.vertex_buffer, gpu.index_buffer, 0u32, gpu.index_count)
+                        }
+                        GroupSource::Dynamic { .. } => {
+                            let Some(&(first, count)) = dyn_spans.get(&gi) else {
+                                continue;
+                            };
+                            (
+                                self.dyn_vertex_bufs[slot].buffer,
+                                self.dyn_index_bufs[slot].buffer,
+                                first,
+                                count,
+                            )
+                        }
+                    };
+                    let (inst_first, inst_count) = spans[gi];
+                    self.core.device.cmd_bind_vertex_buffers(
+                        cb,
+                        0,
+                        &[vb, self.instance_bufs[slot].buffer],
+                        &[0, inst_first as u64 * 64],
+                    );
+                    self.core
+                        .device
+                        .cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT32);
+                    self.core
+                        .device
+                        .cmd_draw_indexed(cb, i_count, inst_count, i_first, 0, 0);
+                }
+                self.core.device.cmd_end_render_pass(cb);
+            }
 
             let clear_values = [
                 vk::ClearValue {
@@ -1593,6 +2054,9 @@ struct GlUniforms {
 struct OpenGlScene {
     ctx: super::opengl::context::GlContext,
     program: glow::Program,
+    shadow_program: glow::Program,
+    shadow_fbo: glow::Framebuffer,
+    shadow_tex: glow::Texture,
     uniforms: GlUniforms,
     ubo: glow::Buffer,
     instance_vbo: glow::Buffer,
@@ -1657,13 +2121,89 @@ impl OpenGlScene {
             )?
         };
 
+        let shadow_program = unsafe {
+            super::opengl::shader::compile_program(
+                &ctx.gl,
+                &super::opengl::shader::expand_embedded(GL_SCENE_VERT)?,
+                "#version 330 core\nvoid main() {}\n",
+            )?
+        };
+
+        let (shadow_fbo, shadow_tex) = unsafe {
+            let gl = &ctx.gl;
+            let tex = gl.create_texture().map_err(|e| e.to_string())?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::DEPTH_COMPONENT32F as i32,
+                SHADOW_MAP_SIZE as i32,
+                SHADOW_MAP_SIZE as i32,
+                0,
+                glow::DEPTH_COMPONENT,
+                glow::FLOAT,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_BORDER as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_BORDER as i32,
+            );
+            // Outside the map = lit.
+            gl.tex_parameter_f32_slice(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_BORDER_COLOR,
+                &[1.0, 1.0, 1.0, 1.0],
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_COMPARE_MODE,
+                glow::COMPARE_REF_TO_TEXTURE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_COMPARE_FUNC,
+                glow::LEQUAL as i32,
+            );
+            let fbo = gl.create_framebuffer().map_err(|e| e.to_string())?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            gl.draw_buffer(glow::NONE);
+            gl.read_buffer(glow::NONE);
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                return Err(format!("shadow FBO incomplete: 0x{status:x}").into());
+            }
+            (fbo, tex)
+        };
+
         let (uniforms, ubo, instance_vbo, dyn_vao, dyn_vbo, dyn_ebo) = unsafe {
             let gl = &ctx.gl;
             gl.use_program(Some(program));
 
-            // Frame UBO at binding 0.
+            // Frame UBO at binding 0 for both programs.
             if let Some(idx) = gl.get_uniform_block_index(program, "FrameData") {
                 gl.uniform_block_binding(program, idx, 0);
+            }
+            if let Some(idx) = gl.get_uniform_block_index(shadow_program, "FrameData") {
+                gl.uniform_block_binding(shadow_program, idx, 0);
+            }
+            if let Some(u) = gl.get_uniform_location(program, "shadowMap") {
+                gl.uniform_1_i32(Some(&u), 5);
             }
             let ubo = gl.create_buffer().map_err(|e| e.to_string())?;
             gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(ubo));
@@ -1724,6 +2264,9 @@ impl OpenGlScene {
         Ok(Self {
             ctx,
             program,
+            shadow_program,
+            shadow_fbo,
+            shadow_tex,
             uniforms,
             ubo,
             instance_vbo,
@@ -1816,6 +2359,94 @@ impl OpenGlScene {
 
         let gl = &self.ctx.gl;
         unsafe {
+            // All instance matrices once (shared by shadow + main passes).
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&instances),
+                glow::DYNAMIC_DRAW,
+            );
+
+            if frame.has_shadow {
+                // Depth-only pass from the light with forward depth.
+                let mut sframe = frame.frame;
+                sframe.view_proj = sframe.light_space;
+                gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.ubo));
+                gl.buffer_data_u8_slice(
+                    glow::UNIFORM_BUFFER,
+                    bytemuck::bytes_of(&sframe),
+                    glow::DYNAMIC_DRAW,
+                );
+                gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(self.ubo));
+
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.shadow_fbo));
+                gl.viewport(0, 0, SHADOW_MAP_SIZE as i32, SHADOW_MAP_SIZE as i32);
+                gl.depth_mask(true);
+                gl.clear_depth_f32(1.0);
+                gl.depth_func(glow::LESS);
+                gl.clear(glow::DEPTH_BUFFER_BIT);
+                gl.disable(glow::BLEND);
+                gl.disable(glow::CULL_FACE);
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(2.5, 2.0);
+                gl.use_program(Some(self.shadow_program));
+
+                for (gi, g) in frame.groups.iter().enumerate() {
+                    if !g.mat.cast_shadows || g.topology != DrawTopology::Triangles {
+                        continue;
+                    }
+                    let (inst_first, inst_count) = spans[gi];
+                    match &g.source {
+                        GroupSource::Static { mesh, .. } => {
+                            let Some(gpu) = self.gpu_mesh_cache.get(mesh) else {
+                                continue;
+                            };
+                            gl.bind_vertex_array(Some(gpu.vao));
+                            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+                            gl_setup_instance_attribs(gl, inst_first as i32 * 64);
+                            gl.draw_elements_instanced(
+                                glow::TRIANGLES,
+                                gpu.index_count,
+                                glow::UNSIGNED_INT,
+                                0,
+                                inst_count as i32,
+                            );
+                        }
+                        GroupSource::Dynamic { vertices, indices } => {
+                            if vertices.is_empty() || indices.is_empty() {
+                                continue;
+                            }
+                            gl.bind_vertex_array(Some(self.dyn_vao));
+                            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.dyn_vbo));
+                            gl.buffer_data_u8_slice(
+                                glow::ARRAY_BUFFER,
+                                bytemuck::cast_slice(vertices),
+                                glow::DYNAMIC_DRAW,
+                            );
+                            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.dyn_ebo));
+                            gl.buffer_data_u8_slice(
+                                glow::ELEMENT_ARRAY_BUFFER,
+                                bytemuck::cast_slice(indices),
+                                glow::DYNAMIC_DRAW,
+                            );
+                            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+                            gl_setup_instance_attribs(gl, 0);
+                            gl.draw_elements_instanced(
+                                glow::TRIANGLES,
+                                indices.len() as i32,
+                                glow::UNSIGNED_INT,
+                                0,
+                                1,
+                            );
+                        }
+                    }
+                }
+                gl.disable(glow::POLYGON_OFFSET_FILL);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.clear_depth_f32(0.0);
+                gl.depth_func(glow::GEQUAL);
+            }
+
             gl.viewport(0, 0, self.width as i32, self.height as i32);
             let c = frame.clear_color;
             gl.clear_color(c[0], c[1], c[2], c[3]);
@@ -1833,13 +2464,9 @@ impl OpenGlScene {
             );
             gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(self.ubo));
 
-            // All instance matrices once.
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&instances),
-                glow::DYNAMIC_DRAW,
-            );
+            // Shadow map on unit 5 for the whole pass.
+            gl.active_texture(glow::TEXTURE5);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_tex));
 
             let mut cur_blend = false;
             gl.disable(glow::BLEND);

@@ -6,6 +6,8 @@
 #include "common/pbr_lighting.glsl"
 #include "common/tonemap.glsl"
 
+layout(set = 0, binding = 1) uniform sampler2DShadow shadowMap;
+
 layout(set = 1, binding = 0) uniform sampler2D baseMap;
 layout(set = 1, binding = 1) uniform sampler2D mrMap;
 layout(set = 1, binding = 2) uniform sampler2D normalMap;
@@ -33,6 +35,30 @@ vec3 perturb_normal(vec3 N, vec3 T, float signBit, vec3 mapN) {
     vec3 B = cross(N, T) * signBit;
     mat3 TBN = mat3(normalize(T), normalize(B), normalize(N));
     return normalize(TBN * mapN);
+}
+
+// PCF 3x3 against the directional shadow map. 1.0 = fully lit.
+float shadow_factor(vec3 worldPos, vec3 N) {
+    if (frame.shadow_params.x < 0.5) {
+        return 1.0;
+    }
+    vec3 sampleWorld = worldPos + N * frame.shadow_params.w;
+    vec4 clip = frame.light_space * vec4(sampleWorld, 1.0);
+    vec3 ndc = clip.xyz / clip.w;
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    // Vulkan: framebuffer row 0 is ndc.y = -1 of the (y-flipped) shadow pass.
+    vec2 uv = vec2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+    float ref = ndc.z - frame.shadow_params.z;
+    float texel = frame.shadow_params.y;
+    float sum = 0.0;
+    for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            sum += texture(shadowMap, vec3(uv + vec2(dx, dy) * texel, ref));
+        }
+    }
+    return sum / 9.0;
 }
 
 void main() {
@@ -96,6 +122,10 @@ void main() {
         if (t == 0) {
             L = normalize(light.dir_type.xyz);
             radiance = light.color_shadow.rgb;
+            // mat.flags_mode.w = receives shadows
+            if (light.color_shadow.w > 0.5 && mat.flags_mode.w > 0.5) {
+                radiance *= shadow_factor(vPos, N);
+            }
         } else {
             vec3 toLight = light.pos_range.xyz - vPos;
             float distSq = dot(toLight, toLight);
