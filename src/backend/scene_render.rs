@@ -30,27 +30,40 @@ pub enum DrawTopology {
     Lines,
 }
 
-/// One GPU draw (world-space verts; albedo in vertex color, lighting in fragment).
+/// One GPU draw (world-space verts; PBR in fragment).
+/// Textures are referenced by AssetId — GPU upload is cached, never per-frame.
 pub struct DrawBatch {
     pub topology: DrawTopology,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
-    /// Base color map (glTF baseColorTexture).
-    pub texture: Option<TextureData>,
-    /// Metallic-roughness map (glTF: G=roughness, B=metallic).
-    pub mr_texture: Option<TextureData>,
+    pub base_id: Option<AssetId<Image>>,
+    pub mr_id: Option<AssetId<Image>>,
+    pub normal_id: Option<AssetId<Image>>,
+    pub ao_id: Option<AssetId<Image>>,
     pub roughness: f32,
     pub metallic: f32,
+    pub reflectance: f32,
     pub unlit: bool,
 }
 
-/// Shared frame lighting (push constants / uniforms).
+/// Frame lights (Bevy-compatible premultiplied radiances).
 #[derive(Clone, Copy)]
 pub struct FrameLight {
-    pub light_dir: [f32; 3],
-    pub light_strength: f32,
     pub view_pos: [f32; 3],
+    /// color.rgb * brightness (cd/m²), same as Bevy GPU ambient_color
     pub ambient: [f32; 3],
+    /// Bevy Exposure::BLENDER → exp2(-9.7)/1.2
+    pub exposure: f32,
+    pub dir_active: bool,
+    pub dir_to_light: [f32; 3],
+    /// color * illuminance
+    pub dir_radiance: [f32; 3],
+    pub point_active: bool,
+    pub point_pos: [f32; 3],
+    /// 1 / range²
+    pub point_inv_range2: f32,
+    /// color * intensity / (4π)
+    pub point_radiance: [f32; 3],
 }
 
 pub struct ExtractedFrame {
@@ -59,37 +72,79 @@ pub struct ExtractedFrame {
     pub batches: Vec<DrawBatch>,
 }
 
-/// 128-byte push constant block matching scene*.vert
+/// Matches `shaders/scene.vert` push layout (192 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ScenePush {
     view_proj: [[f32; 4]; 4],
-    light_dir_strength: [f32; 4],
-    view_pos: [f32; 4],
-    ambient: [f32; 4],
-    mat_params: [f32; 4], // roughness, metallic, unlit, has_mr
+    view_pos_pad: [f32; 4],
+    ambient_exposure: [f32; 4],
+    dir_dir: [f32; 4],
+    dir_color: [f32; 4],
+    point_pos_invr2: [f32; 4],
+    point_color: [f32; 4],
+    mat_rmur: [f32; 4],
+    mat_flags: [f32; 4],
 }
 
 impl ScenePush {
-    fn new(view_proj: Mat4, light: &FrameLight, roughness: f32, metallic: f32, unlit: bool, has_mr: bool) -> Self {
+    fn new(view_proj: Mat4, light: &FrameLight, batch: &DrawBatch) -> Self {
         Self {
             view_proj: view_proj.to_cols_array_2d(),
-            light_dir_strength: [
-                light.light_dir[0],
-                light.light_dir[1],
-                light.light_dir[2],
-                light.light_strength,
+            view_pos_pad: [
+                light.view_pos[0],
+                light.view_pos[1],
+                light.view_pos[2],
+                0.0,
             ],
-            view_pos: [light.view_pos[0], light.view_pos[1], light.view_pos[2], 0.0],
-            ambient: [light.ambient[0], light.ambient[1], light.ambient[2], 0.0],
-            mat_params: [
-                roughness,
-                metallic,
-                if unlit { 1.0 } else { 0.0 },
-                if has_mr { 1.0 } else { 0.0 },
+            ambient_exposure: [
+                light.ambient[0],
+                light.ambient[1],
+                light.ambient[2],
+                light.exposure,
+            ],
+            dir_dir: [
+                light.dir_to_light[0],
+                light.dir_to_light[1],
+                light.dir_to_light[2],
+                if light.dir_active { 1.0 } else { 0.0 },
+            ],
+            dir_color: [
+                light.dir_radiance[0],
+                light.dir_radiance[1],
+                light.dir_radiance[2],
+                0.0,
+            ],
+            point_pos_invr2: [
+                light.point_pos[0],
+                light.point_pos[1],
+                light.point_pos[2],
+                light.point_inv_range2,
+            ],
+            point_color: [
+                light.point_radiance[0],
+                light.point_radiance[1],
+                light.point_radiance[2],
+                if light.point_active { 1.0 } else { 0.0 },
+            ],
+            mat_rmur: [
+                batch.roughness,
+                batch.metallic,
+                if batch.unlit { 1.0 } else { 0.0 },
+                batch.reflectance,
+            ],
+            mat_flags: [
+                if batch.mr_id.is_some() { 1.0 } else { 0.0 },
+                if batch.normal_id.is_some() { 1.0 } else { 0.0 },
+                if batch.ao_id.is_some() { 1.0 } else { 0.0 },
+                0.0,
             ],
         }
     }
+}
+
+fn bevy_exposure_blender() -> f32 {
+    (-9.7_f32).exp2() / 1.2
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +209,15 @@ impl FloSceneRenderer {
             SceneGpu::Vulkan(gpu) => gpu.draw(frame),
             #[cfg(feature = "opengl")]
             SceneGpu::OpenGl(gpu) => gpu.draw(frame),
+        }
+    }
+
+    fn ensure_image(&mut self, id: AssetId<Image>, images: &Assets<Image>, srgb: bool) {
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            SceneGpu::Vulkan(gpu) => gpu.ensure_image(id, images, srgb),
+            #[cfg(feature = "opengl")]
+            SceneGpu::OpenGl(gpu) => gpu.ensure_image(id, images, srgb),
         }
     }
 
@@ -240,12 +304,7 @@ pub fn flo_render_scene(
     let Ok((cam_tf, projection)) = cameras.single() else {
         renderer.render_extracted(&ExtractedFrame {
             view_proj: Mat4::IDENTITY,
-            light: FrameLight {
-                light_dir: [0.5, 1.0, 0.5],
-                light_strength: 1.0,
-                view_pos: [0.0, 0.0, 0.0],
-                ambient: [0.15, 0.15, 0.15],
-            },
+            light: default_frame_light(),
             batches: Vec::new(),
         });
         return;
@@ -254,16 +313,12 @@ pub fn flo_render_scene(
     let view = cam_tf.to_matrix().inverse();
     let proj = projection_matrix(projection, aspect, renderer.is_vulkan());
     let view_proj = proj * view;
-    let (light_dir, light_strength) = extract_light(&lights, &point_lights, cam_tf.translation());
-    let ambient_rgb = extract_ambient(ambient.as_deref());
-    let view_pos = cam_tf.translation();
-
-    let light = FrameLight {
-        light_dir: light_dir.to_array(),
-        light_strength,
-        view_pos: view_pos.to_array(),
-        ambient: ambient_rgb,
-    };
+    let light = extract_frame_light(
+        &lights,
+        &point_lights,
+        ambient.as_deref(),
+        cam_tf.translation(),
+    );
 
     let mut batches: Vec<DrawBatch> = Vec::new();
 
@@ -278,60 +333,76 @@ pub fn flo_render_scene(
             _ => continue,
         };
 
-        let mat = resolve_material(mat3d, flo_surf, &materials, &images);
+        let mat = resolve_material(mat3d, flo_surf, &materials);
+
+        // Ensure GPU textures exist once (upload on first use only).
+        if let Some(id) = mat.base_id {
+            renderer.ensure_image(id, &images, true);
+        }
+        if let Some(id) = mat.mr_id {
+            renderer.ensure_image(id, &images, false);
+        }
+        if let Some(id) = mat.normal_id {
+            renderer.ensure_image(id, &images, false);
+        }
+        if let Some(id) = mat.ao_id {
+            renderer.ensure_image(id, &images, false);
+        }
 
         let dynamic = dynamic.is_some() || skinned.is_some();
         let id = mesh3d.0.id();
 
-        let local_mesh = if dynamic {
-            mesh_data_from_bevy(bevy_mesh)
+        if dynamic {
+            // Dynamic path: rebuild CPU mesh each frame.
+            let Some(local_mesh) = mesh_data_from_bevy(bevy_mesh) else {
+                continue;
+            };
+            let model = tf.to_matrix();
+            let joint_mats =
+                skinned.and_then(|s| build_joint_matrices(s, &joint_tf, &inverse_bindposes));
+            let (vertices, indices) =
+                transform_mesh(&local_mesh, model, joint_mats.as_deref(), bevy_mesh, mat.albedo);
+            batches.push(DrawBatch {
+                topology,
+                vertices,
+                indices,
+                base_id: mat.base_id,
+                mr_id: mat.mr_id,
+                normal_id: mat.normal_id,
+                ao_id: mat.ao_id,
+                roughness: mat.roughness,
+                metallic: mat.metallic,
+                reflectance: mat.reflectance,
+                unlit: mat.unlit,
+            });
         } else {
             if !renderer.mesh_cache.contains_key(&id) {
                 if let Some(data) = mesh_data_from_bevy(bevy_mesh) {
                     renderer.mesh_cache.insert(id, data);
                 }
             }
-            renderer.mesh_cache.get(&id).cloned()
-        };
-        let Some(local_mesh) = local_mesh else {
-            continue;
-        };
-
-        let model = tf.to_matrix();
-        let joint_mats =
-            skinned.and_then(|s| build_joint_matrices(s, &joint_tf, &inverse_bindposes));
-
-        let mut vertices = Vec::with_capacity(local_mesh.vertices.len());
-        for (i, v) in local_mesh.vertices.iter().enumerate() {
-            let (world_pos, world_n) = if let Some(ref joints) = joint_mats {
-                if let Some((ji, jw)) = skin_attrs_at(bevy_mesh, i) {
-                    skin_transform(v, joints, ji, jw)
-                } else {
-                    transform_vertex(v, model)
-                }
-            } else {
-                transform_vertex(v, model)
+            let Some(local_mesh) = renderer.mesh_cache.get(&id) else {
+                continue;
             };
-
-            // Albedo only — specular/diffuse in fragment shader.
-            vertices.push(Vertex::with_color(
-                world_pos.to_array(),
-                world_n.to_array(),
-                v.uv,
-                mat.albedo,
-            ));
+            let model = tf.to_matrix();
+            let joint_mats =
+                skinned.and_then(|s| build_joint_matrices(s, &joint_tf, &inverse_bindposes));
+            let (vertices, indices) =
+                transform_mesh(local_mesh, model, joint_mats.as_deref(), bevy_mesh, mat.albedo);
+            batches.push(DrawBatch {
+                topology,
+                vertices,
+                indices,
+                base_id: mat.base_id,
+                mr_id: mat.mr_id,
+                normal_id: mat.normal_id,
+                ao_id: mat.ao_id,
+                roughness: mat.roughness,
+                metallic: mat.metallic,
+                reflectance: mat.reflectance,
+                unlit: mat.unlit,
+            });
         }
-
-        batches.push(DrawBatch {
-            topology,
-            vertices,
-            indices: local_mesh.indices.clone(),
-            texture: mat.base_tex,
-            mr_texture: mat.mr_tex,
-            roughness: mat.roughness,
-            metallic: mat.metallic,
-            unlit: mat.unlit,
-        });
     }
 
     renderer.render_extracted(&ExtractedFrame {
@@ -341,64 +412,95 @@ pub fn flo_render_scene(
     });
 }
 
+fn transform_mesh(
+    local_mesh: &MeshData,
+    model: Mat4,
+    joint_mats: Option<&[Mat4]>,
+    bevy_mesh: &Mesh,
+    albedo: [f32; 4],
+) -> (Vec<Vertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(local_mesh.vertices.len());
+    for (i, v) in local_mesh.vertices.iter().enumerate() {
+        let (world_pos, world_n) = if let Some(joints) = joint_mats {
+            if let Some((ji, jw)) = skin_attrs_at(bevy_mesh, i) {
+                skin_transform(v, joints, ji, jw)
+            } else {
+                transform_vertex(v, model)
+            }
+        } else {
+            transform_vertex(v, model)
+        };
+        let mut out = *v;
+        out.position = world_pos.to_array();
+        out.normal = world_n.to_array();
+        let t = Vec3::from_array([v.tangent[0], v.tangent[1], v.tangent[2]]);
+        let tw = Mat3::from_mat4(model).mul_vec3(t).normalize_or_zero();
+        out.tangent = [tw.x, tw.y, tw.z, v.tangent[3]];
+        out.color = albedo;
+        vertices.push(out);
+    }
+    (vertices, local_mesh.indices.clone())
+}
+
 struct ResolvedMat {
     albedo: [f32; 4],
     unlit: bool,
-    base_tex: Option<TextureData>,
-    mr_tex: Option<TextureData>,
+    base_id: Option<AssetId<Image>>,
+    mr_id: Option<AssetId<Image>>,
+    normal_id: Option<AssetId<Image>>,
+    ao_id: Option<AssetId<Image>>,
     roughness: f32,
     metallic: f32,
+    reflectance: f32,
 }
 
 fn resolve_material(
     mat3d: Option<&MeshMaterial3d<StandardMaterial>>,
     flo_surf: Option<&FloSurface>,
     materials: &Assets<StandardMaterial>,
-    images: &Assets<Image>,
 ) -> ResolvedMat {
     if let Some(surf) = flo_surf {
         return ResolvedMat {
             albedo: surf.color,
             unlit: surf.unlit,
-            base_tex: None,
-            mr_tex: None,
+            base_id: None,
+            mr_id: None,
+            normal_id: None,
+            ao_id: None,
             roughness: 0.5,
             metallic: 0.0,
+            reflectance: 0.5,
         };
     }
     if let Some(h) = mat3d {
         if let Some(m) = materials.get(&h.0) {
-            let base_tex = m
-                .base_color_texture
-                .as_ref()
-                .and_then(|img_h| images.get(img_h))
-                .and_then(image_to_texture);
-            let mr_tex = m
-                .metallic_roughness_texture
-                .as_ref()
-                .and_then(|img_h| images.get(img_h))
-                .and_then(image_to_texture);
             return ResolvedMat {
                 albedo: color_rgba(m),
                 unlit: m.unlit,
-                base_tex,
-                mr_tex,
-                roughness: m.perceptual_roughness.clamp(0.04, 1.0),
+                base_id: m.base_color_texture.as_ref().map(|h| h.id()),
+                mr_id: m.metallic_roughness_texture.as_ref().map(|h| h.id()),
+                normal_id: m.normal_map_texture.as_ref().map(|h| h.id()),
+                ao_id: m.occlusion_texture.as_ref().map(|h| h.id()),
+                roughness: m.perceptual_roughness.clamp(0.089, 1.0),
                 metallic: m.metallic.clamp(0.0, 1.0),
+                reflectance: m.reflectance.clamp(0.0, 1.0),
             };
         }
     }
     ResolvedMat {
         albedo: [0.7, 0.7, 0.7, 1.0],
         unlit: false,
-        base_tex: None,
-        mr_tex: None,
+        base_id: None,
+        mr_id: None,
+        normal_id: None,
+        ao_id: None,
         roughness: 0.5,
         metallic: 0.0,
+        reflectance: 0.5,
     }
 }
 
-fn image_to_texture(img: &Image) -> Option<TextureData> {
+fn image_to_texture(img: &Image, srgb: bool) -> Option<TextureData> {
     let data = img.data.as_ref()?;
     let w = img.texture_descriptor.size.width;
     let h = img.texture_descriptor.size.height;
@@ -424,7 +526,86 @@ fn image_to_texture(img: &Image) -> Option<TextureData> {
             }
         }
     };
-    Some(TextureData::new(rgba, w, h))
+    Some(if srgb {
+        TextureData::new(rgba, w, h)
+    } else {
+        TextureData::new_linear(rgba, w, h)
+    })
+}
+
+fn default_frame_light() -> FrameLight {
+    FrameLight {
+        view_pos: [0.0, 0.0, 0.0],
+        ambient: [80.0, 80.0, 80.0], // GlobalAmbientLight::default brightness * white
+        exposure: bevy_exposure_blender(),
+        dir_active: false,
+        dir_to_light: [0.0, 1.0, 0.0],
+        dir_radiance: [0.0, 0.0, 0.0],
+        point_active: false,
+        point_pos: [0.0, 0.0, 0.0],
+        point_inv_range2: 0.0,
+        point_radiance: [0.0, 0.0, 0.0],
+    }
+}
+
+fn extract_frame_light(
+    lights: &Query<(&DirectionalLight, &GlobalTransform)>,
+    point_lights: &Query<(&PointLight, &GlobalTransform)>,
+    ambient: Option<&GlobalAmbientLight>,
+    cam_pos: Vec3,
+) -> FrameLight {
+    // Bevy: ambient_color = linear(color) * brightness
+    let amb = ambient.cloned().unwrap_or_default();
+    let ac = amb.color.to_linear();
+    let ambient_rgb = [
+        ac.red * amb.brightness,
+        ac.green * amb.brightness,
+        ac.blue * amb.brightness,
+    ];
+
+    let mut fl = FrameLight {
+        view_pos: cam_pos.to_array(),
+        ambient: ambient_rgb,
+        exposure: bevy_exposure_blender(),
+        dir_active: false,
+        dir_to_light: [0.0, 1.0, 0.0],
+        dir_radiance: [0.0, 0.0, 0.0],
+        point_active: false,
+        point_pos: [0.0, 0.0, 0.0],
+        point_inv_range2: 0.0,
+        point_radiance: [0.0, 0.0, 0.0],
+    };
+
+    if let Some((light, tf)) = lights.iter().next() {
+        // Bevy: direction_to_light = -forward
+        let dir = (-tf.forward().as_vec3()).normalize_or_zero();
+        let c = light.color.to_linear();
+        // Bevy: color * illuminance premultiplied
+        fl.dir_active = true;
+        fl.dir_to_light = dir.to_array();
+        fl.dir_radiance = [
+            c.red * light.illuminance,
+            c.green * light.illuminance,
+            c.blue * light.illuminance,
+        ];
+    }
+
+    if let Some((pl, tf)) = point_lights.iter().next() {
+        let c = pl.color.to_linear();
+        // Bevy: intensity / 4π as luminous intensity factor
+        let inv_4pi = 1.0 / (4.0 * std::f32::consts::PI);
+        let range = pl.range.max(0.001);
+        fl.point_active = true;
+        fl.point_pos = tf.translation().to_array();
+        fl.point_inv_range2 = 1.0 / (range * range);
+        fl.point_radiance = [
+            c.red * pl.intensity * inv_4pi,
+            c.green * pl.intensity * inv_4pi,
+            c.blue * pl.intensity * inv_4pi,
+        ];
+    }
+
+    fl
 }
 
 fn transform_vertex(v: &Vertex, model: Mat4) -> (Vec3, Vec3) {
@@ -506,37 +687,6 @@ fn projection_matrix(projection: Option<&Projection>, aspect: f32, vulkan_y_flip
     proj
 }
 
-fn extract_light(
-    lights: &Query<(&DirectionalLight, &GlobalTransform)>,
-    point_lights: &Query<(&PointLight, &GlobalTransform)>,
-    cam_pos: Vec3,
-) -> (Vec3, f32) {
-    if let Some((light, tf)) = lights.iter().next() {
-        let dir = (-tf.forward().as_vec3()).normalize_or_zero();
-        // Bevy illuminance is in lux; map to a usable diffuse/specular scale.
-        let strength = (light.illuminance / 12_000.0).clamp(0.5, 3.0);
-        return (dir, strength);
-    }
-    // Fallback: point light → direction from surface toward light approximated from camera area
-    if let Some((pl, tf)) = point_lights.iter().next() {
-        let to_light = (tf.translation() - cam_pos).normalize_or_zero();
-        let strength = (pl.intensity / 1_500_000.0).clamp(0.4, 2.5);
-        return (to_light, strength);
-    }
-    (Vec3::new(0.5, 1.0, 0.5).normalize(), 1.0)
-}
-
-fn extract_ambient(ambient: Option<&GlobalAmbientLight>) -> [f32; 3] {
-    match ambient {
-        Some(a) => {
-            let c = a.color.to_linear();
-            let k = (a.brightness / 1000.0).clamp(0.05, 0.6);
-            [c.red * k, c.green * k, c.blue * k]
-        }
-        None => [0.15, 0.15, 0.15],
-    }
-}
-
 fn color_rgba(material: &StandardMaterial) -> [f32; 4] {
     let c = material.base_color.to_linear();
     [c.red, c.green, c.blue, c.alpha]
@@ -557,14 +707,18 @@ struct VulkanScene {
     solid_layout: vk::PipelineLayout,
     line_pipeline: vk::Pipeline,
     line_layout: vk::PipelineLayout,
-    textured_pipeline: vk::Pipeline,
-    textured_layout: vk::PipelineLayout,
     descriptor_pool: vk::DescriptorPool,
     descriptor_set_layout: vk::DescriptorSetLayout,
     sampler: vk::Sampler,
     white_texture: super::vulkan::texture::Texture,
     default_mr_texture: super::vulkan::texture::Texture,
+    default_normal_texture: super::vulkan::texture::Texture,
+    default_ao_texture: super::vulkan::texture::Texture,
     white_set: vk::DescriptorSet,
+    /// Cached GPU textures by Bevy image asset id.
+    tex_cache: HashMap<AssetId<Image>, Texture>,
+    /// Cached descriptor sets for material texture combos.
+    set_cache: HashMap<[Option<AssetId<Image>>; 4], vk::DescriptorSet>,
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
     index_buffer: vk::Buffer,
@@ -608,18 +762,16 @@ impl VulkanScene {
             .offset(0)
             .size(std::mem::size_of::<ScenePush>() as u32);
 
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-        ];
+        let mut bindings = Vec::new();
+        for b in 0u32..4 {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            );
+        }
         let descriptor_set_layout = create_descriptor_set_layout(&core.device, &bindings)?;
 
         let (solid_pipeline, solid_layout) = PipelineBuilder::new(
@@ -634,6 +786,7 @@ impl VulkanScene {
             MeshVertex::get_attribute_descriptions(),
         )
         .with_push_constants(vec![push])
+        .with_descriptor_sets(vec![descriptor_set_layout])
         .with_depth_test(true)
         .with_cull_mode(vk::CullModeFlags::NONE)
         .with_topology(vk::PrimitiveTopology::TRIANGLE_LIST)
@@ -652,34 +805,17 @@ impl VulkanScene {
             MeshVertex::get_attribute_descriptions(),
         )
         .with_push_constants(vec![push])
+        .with_descriptor_sets(vec![descriptor_set_layout])
         .with_depth_test(true)
         .with_cull_mode(vk::CullModeFlags::NONE)
         .with_topology(vk::PrimitiveTopology::LINE_LIST)
         .build()?;
 
-        let (textured_pipeline, textured_layout) = PipelineBuilder::new(
-            core.device.clone(),
-            "shaders/scene_textured.vert.spv",
-            "shaders/scene_textured.frag.spv",
-            core.swapchain_extent,
-            core.render_pass,
-        )?
-        .with_vertex_input(
-            vec![MeshVertex::get_binding_description()],
-            MeshVertex::get_attribute_descriptions(),
-        )
-        .with_push_constants(vec![push])
-        .with_descriptor_sets(vec![descriptor_set_layout])
-        .with_depth_test(true)
-        .with_cull_mode(vk::CullModeFlags::NONE)
-        .with_topology(vk::PrimitiveTopology::TRIANGLE_LIST)
-        .with_alpha_blending(true)
-        .build()?;
-
         let sampler = create_texture_sampler(&core.device)?;
-        let white = TextureData::new(vec![255, 255, 255, 255], 1, 1);
-        // Default MR: G=1.0 roughness, B=0 metallic (when map absent we ignore via has_mr).
-        let default_mr = TextureData::new(vec![0, 255, 0, 255], 1, 1);
+        let white = TextureData::new(vec![255, 255, 255, 255], 1, 1); // sRGB
+        let default_mr = TextureData::new_linear(vec![0, 255, 0, 255], 1, 1); // rough=1, metal=0
+        let default_normal = TextureData::new_linear(vec![128, 128, 255, 255], 1, 1); // +Z
+        let default_ao = TextureData::new_linear(vec![255, 255, 255, 255], 1, 1);
         let white_texture = Texture::create(
             &core.instance,
             &core.device,
@@ -696,10 +832,26 @@ impl VulkanScene {
             core.graphics_queue,
             &default_mr,
         )?;
+        let default_normal_texture = Texture::create(
+            &core.instance,
+            &core.device,
+            core.physical_device,
+            core.command_pool,
+            core.graphics_queue,
+            &default_normal,
+        )?;
+        let default_ao_texture = Texture::create(
+            &core.instance,
+            &core.device,
+            core.physical_device,
+            core.command_pool,
+            core.graphics_queue,
+            &default_ao,
+        )?;
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 256,
+            descriptor_count: 512,
         }];
         let descriptor_pool = create_descriptor_pool(&core.device, 128, &pool_sizes)?;
         let sets = allocate_descriptor_sets(
@@ -715,6 +867,20 @@ impl VulkanScene {
             default_mr_texture.view,
             sampler,
             1,
+        );
+        update_descriptor_sets_texture(
+            &core.device,
+            white_set,
+            default_normal_texture.view,
+            sampler,
+            2,
+        );
+        update_descriptor_sets_texture(
+            &core.device,
+            white_set,
+            default_ao_texture.view,
+            sampler,
+            3,
         );
 
         let (vertex_buffer, vertex_memory) = create_host_buffer(
@@ -734,14 +900,16 @@ impl VulkanScene {
             solid_layout,
             line_pipeline,
             line_layout,
-            textured_pipeline,
-            textured_layout,
             descriptor_pool,
             descriptor_set_layout,
             sampler,
             white_texture,
             default_mr_texture,
+            default_normal_texture,
+            default_ao_texture,
             white_set,
+            tex_cache: HashMap::new(),
+            set_cache: HashMap::new(),
             vertex_buffer,
             vertex_memory,
             index_buffer,
@@ -749,6 +917,61 @@ impl VulkanScene {
             capacity_vertices: 256,
             capacity_indices: 256,
         })
+    }
+
+    fn ensure_image(&mut self, id: AssetId<Image>, images: &Assets<Image>, srgb: bool) {
+        if self.tex_cache.contains_key(&id) {
+            return;
+        }
+        let Some(img) = images.get(id) else {
+            return;
+        };
+        let Some(data) = image_to_texture(img, srgb) else {
+            return;
+        };
+        match Texture::create(
+            &self.core.instance,
+            &self.core.device,
+            self.core.physical_device,
+            self.core.command_pool,
+            self.core.graphics_queue,
+            &data,
+        ) {
+            Ok(tex) => {
+                self.tex_cache.insert(id, tex);
+            }
+            Err(e) => eprintln!("flo: texture upload {id:?}: {e}"),
+        }
+    }
+
+    fn view_for(&self, id: Option<AssetId<Image>>, fallback: vk::ImageView) -> vk::ImageView {
+        id.and_then(|i| self.tex_cache.get(&i).map(|t| t.view))
+            .unwrap_or(fallback)
+    }
+
+    fn descriptor_for_batch(&mut self, batch: &DrawBatch) -> vk::DescriptorSet {
+        let key = [batch.base_id, batch.mr_id, batch.normal_id, batch.ao_id];
+        if let Some(&set) = self.set_cache.get(&key) {
+            return set;
+        }
+        let Ok(sets) = allocate_descriptor_sets(
+            &self.core.device,
+            self.descriptor_pool,
+            &[self.descriptor_set_layout],
+        ) else {
+            return self.white_set;
+        };
+        let set = sets[0];
+        let base = self.view_for(batch.base_id, self.white_texture.view);
+        let mr = self.view_for(batch.mr_id, self.default_mr_texture.view);
+        let nrm = self.view_for(batch.normal_id, self.default_normal_texture.view);
+        let ao = self.view_for(batch.ao_id, self.default_ao_texture.view);
+        update_descriptor_sets_texture(&self.core.device, set, base, self.sampler, 0);
+        update_descriptor_sets_texture(&self.core.device, set, mr, self.sampler, 1);
+        update_descriptor_sets_texture(&self.core.device, set, nrm, self.sampler, 2);
+        update_descriptor_sets_texture(&self.core.device, set, ao, self.sampler, 3);
+        self.set_cache.insert(key, set);
+        set
     }
 
     fn ensure_capacity(
@@ -790,23 +1013,18 @@ impl VulkanScene {
     }
 
     fn draw(&mut self, frame: &ExtractedFrame) {
-        // Merge all batches into one buffer with ranges
+        // Merge batches into host-visible VBO/IBO (cheap vs texture upload).
         let mut all_v = Vec::new();
         let mut all_i = Vec::new();
         struct Range {
             topology: DrawTopology,
-            textured: bool,
-            texture: Option<TextureData>,
-            mr_texture: Option<TextureData>,
-            roughness: f32,
-            metallic: f32,
-            unlit: bool,
+            batch_idx: usize,
             i_first: u32,
             i_count: u32,
         }
         let mut ranges = Vec::new();
 
-        for batch in &frame.batches {
+        for (bi, batch) in frame.batches.iter().enumerate() {
             if batch.indices.is_empty() || batch.vertices.is_empty() {
                 continue;
             }
@@ -818,12 +1036,7 @@ impl VulkanScene {
             }
             ranges.push(Range {
                 topology: batch.topology,
-                textured: batch.texture.is_some(),
-                texture: batch.texture.clone(),
-                mr_texture: batch.mr_texture.clone(),
-                roughness: batch.roughness,
-                metallic: batch.metallic,
-                unlit: batch.unlit,
+                batch_idx: bi,
                 i_first,
                 i_count: batch.indices.len() as u32,
             });
@@ -842,7 +1055,11 @@ impl VulkanScene {
                     .device
                     .map_memory(self.vertex_memory, 0, size, vk::MemoryMapFlags::empty())
                     .expect("map vb");
-                std::ptr::copy_nonoverlapping(all_v.as_ptr() as *const u8, ptr as *mut u8, size as usize);
+                std::ptr::copy_nonoverlapping(
+                    all_v.as_ptr() as *const u8,
+                    ptr as *mut u8,
+                    size as usize,
+                );
                 self.core.device.unmap_memory(self.vertex_memory);
             }
             if !all_i.is_empty() {
@@ -852,129 +1069,26 @@ impl VulkanScene {
                     .device
                     .map_memory(self.index_memory, 0, size, vk::MemoryMapFlags::empty())
                     .expect("map ib");
-                std::ptr::copy_nonoverlapping(all_i.as_ptr() as *const u8, ptr as *mut u8, size as usize);
+                std::ptr::copy_nonoverlapping(
+                    all_i.as_ptr() as *const u8,
+                    ptr as *mut u8,
+                    size as usize,
+                );
                 self.core.device.unmap_memory(self.index_memory);
             }
         }
 
-        // Recreate descriptor sets each frame (pool reset). White set is reallocated first.
-        unsafe {
-            let _ = self.core.device.reset_descriptor_pool(
-                self.descriptor_pool,
-                vk::DescriptorPoolResetFlags::empty(),
-            );
-        }
-        let white_sets = allocate_descriptor_sets(
-            &self.core.device,
-            self.descriptor_pool,
-            &[self.descriptor_set_layout],
-        );
-        let white_set = match white_sets {
-            Ok(s) => {
-                update_descriptor_sets_texture(
-                    &self.core.device,
-                    s[0],
-                    self.white_texture.view,
-                    self.sampler,
-                    0,
-                );
-                update_descriptor_sets_texture(
-                    &self.core.device,
-                    s[0],
-                    self.default_mr_texture.view,
-                    self.sampler,
-                    1,
-                );
-                s[0]
-            }
-            Err(_) => self.white_set,
-        };
-
-        // Per-batch base + MR textures (recreated each frame).
-        let mut gpu_tex: Vec<Option<GpuBatchTex>> = Vec::new();
+        // Resolve descriptor sets from cache (no texture recreate).
+        let mut sets: Vec<vk::DescriptorSet> = Vec::with_capacity(ranges.len());
         for r in &ranges {
-            if !r.textured {
-                gpu_tex.push(None);
-                continue;
-            }
-            let Some(ref td) = r.texture else {
-                gpu_tex.push(None);
-                continue;
-            };
-            let base = match Texture::create(
-                &self.core.instance,
-                &self.core.device,
-                self.core.physical_device,
-                self.core.command_pool,
-                self.core.graphics_queue,
-                td,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("flo base tex: {e}");
-                    gpu_tex.push(None);
-                    continue;
-                }
-            };
-            let mr_owned = if let Some(ref mrd) = r.mr_texture {
-                Texture::create(
-                    &self.core.instance,
-                    &self.core.device,
-                    self.core.physical_device,
-                    self.core.command_pool,
-                    self.core.graphics_queue,
-                    mrd,
-                )
-                .ok()
-            } else {
-                None
-            };
-            let mr_view = mr_owned
-                .as_ref()
-                .map(|t| t.view)
-                .unwrap_or(self.default_mr_texture.view);
-
-            match allocate_descriptor_sets(
-                &self.core.device,
-                self.descriptor_pool,
-                &[self.descriptor_set_layout],
-            ) {
-                Ok(s) => {
-                    update_descriptor_sets_texture(
-                        &self.core.device,
-                        s[0],
-                        base.view,
-                        self.sampler,
-                        0,
-                    );
-                    update_descriptor_sets_texture(
-                        &self.core.device,
-                        s[0],
-                        mr_view,
-                        self.sampler,
-                        1,
-                    );
-                    gpu_tex.push(Some(GpuBatchTex {
-                        base: Some(base),
-                        mr: mr_owned,
-                        set: s[0],
-                    }));
-                }
-                Err(_) => {
-                    base.destroy(&self.core.device);
-                    if let Some(m) = mr_owned {
-                        m.destroy(&self.core.device);
-                    }
-                    gpu_tex.push(None);
-                }
-            }
+            let batch = &frame.batches[r.batch_idx];
+            sets.push(self.descriptor_for_batch(batch));
         }
 
         let image_index = match self.core.begin_frame() {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("flo vulkan begin_frame: {e}");
-                self.destroy_temp_textures(&gpu_tex);
                 return;
             }
         };
@@ -1015,12 +1129,9 @@ impl VulkanScene {
                 .cmd_begin_render_pass(cb, &rp_info, vk::SubpassContents::INLINE);
 
             if !all_v.is_empty() {
-                self.core.device.cmd_bind_vertex_buffers(
-                    cb,
-                    0,
-                    &[self.vertex_buffer],
-                    &[0],
-                );
+                self.core
+                    .device
+                    .cmd_bind_vertex_buffers(cb, 0, &[self.vertex_buffer], &[0]);
                 self.core.device.cmd_bind_index_buffer(
                     cb,
                     self.index_buffer,
@@ -1030,30 +1141,14 @@ impl VulkanScene {
             }
 
             for (ri, r) in ranges.iter().enumerate() {
-                let has_mr = r.mr_texture.is_some();
-                let push = ScenePush::new(
-                    frame.view_proj,
-                    &frame.light,
-                    r.roughness,
-                    r.metallic,
-                    r.unlit,
-                    has_mr,
-                );
+                let batch = &frame.batches[r.batch_idx];
+                let push = ScenePush::new(frame.view_proj, &frame.light, batch);
                 let push_bytes = bytemuck::bytes_of(&push);
-
-                let (pipeline, layout, set) = match (r.topology, r.textured) {
-                    (DrawTopology::Lines, _) => (self.line_pipeline, self.line_layout, None),
-                    (DrawTopology::Triangles, true) => {
-                        let set = gpu_tex
-                            .get(ri)
-                            .and_then(|t| t.as_ref().map(|g| g.set))
-                            .unwrap_or(white_set);
-                        (self.textured_pipeline, self.textured_layout, Some(set))
-                    }
-                    (DrawTopology::Triangles, false) => {
-                        (self.solid_pipeline, self.solid_layout, None)
-                    }
+                let (pipeline, layout) = match r.topology {
+                    DrawTopology::Lines => (self.line_pipeline, self.line_layout),
+                    DrawTopology::Triangles => (self.solid_pipeline, self.solid_layout),
                 };
+                let set = sets[ri];
 
                 self.core.device.cmd_bind_pipeline(
                     cb,
@@ -1067,16 +1162,14 @@ impl VulkanScene {
                     0,
                     push_bytes,
                 );
-                if let Some(set) = set {
-                    self.core.device.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        layout,
-                        0,
-                        &[set],
-                        &[],
-                    );
-                }
+                self.core.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[set],
+                    &[],
+                );
                 self.core
                     .device
                     .cmd_draw_indexed(cb, r.i_count, 1, r.i_first, 0, 0);
@@ -1089,30 +1182,10 @@ impl VulkanScene {
         if let Err(e) = self.core.end_frame(image_index) {
             eprintln!("flo vulkan end_frame: {e}");
         }
-        self.destroy_temp_textures(&gpu_tex);
     }
 
-    fn destroy_temp_textures(&self, gpu_tex: &[Option<GpuBatchTex>]) {
-        for t in gpu_tex {
-            if let Some(g) = t {
-                if let Some(ref base) = g.base {
-                    base.destroy(&self.core.device);
-                }
-                if let Some(ref mr) = g.mr {
-                    mr.destroy(&self.core.device);
-                }
-            }
-        }
-    }
 }
 
-// Helper type visible to destroy_temp_textures method scope
-#[cfg(feature = "vulkan")]
-struct GpuBatchTex {
-    base: Option<Texture>,
-    mr: Option<Texture>,
-    set: vk::DescriptorSet,
-}
 
 #[cfg(feature = "vulkan")]
 fn create_host_buffer(
@@ -1138,12 +1211,16 @@ fn create_host_buffer(
 struct OpenGlScene {
     ctx: super::opengl::context::GlContext,
     solid_program: glow::Program,
-    textured_program: glow::Program,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     width: u32,
     height: u32,
+    tex_cache: HashMap<AssetId<Image>, glow::Texture>,
+    white_tex: glow::Texture,
+    default_mr: glow::Texture,
+    default_normal: glow::Texture,
+    default_ao: glow::Texture,
 }
 
 #[cfg(feature = "opengl")]
@@ -1164,11 +1241,6 @@ impl OpenGlScene {
             "shaders/opengl/scene.vert",
             "shaders/opengl/scene.frag",
         )?;
-        let textured_program = load_program(
-            &ctx.gl,
-            "shaders/opengl/scene_textured.vert",
-            "shaders/opengl/scene_textured.frag",
-        )?;
         let (vao, vbo, ebo) = unsafe {
             let gl = &ctx.gl;
             let vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
@@ -1185,6 +1257,8 @@ impl OpenGlScene {
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 24);
             gl.enable_vertex_attrib_array(3);
             gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, stride, 32);
+            gl.enable_vertex_attrib_array(4);
+            gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 48);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
             gl.enable(glow::DEPTH_TEST);
             gl.enable(glow::BLEND);
@@ -1192,16 +1266,68 @@ impl OpenGlScene {
             gl.disable(glow::CULL_FACE);
             (vao, vbo, ebo)
         };
+        let white_tex = unsafe {
+            upload_rgba_texture(&ctx.gl, &TextureData::new(vec![255, 255, 255, 255], 1, 1))?
+        };
+        let default_mr = unsafe {
+            upload_rgba_texture(
+                &ctx.gl,
+                &TextureData::new_linear(vec![0, 255, 0, 255], 1, 1),
+            )?
+        };
+        let default_normal = unsafe {
+            upload_rgba_texture(
+                &ctx.gl,
+                &TextureData::new_linear(vec![128, 128, 255, 255], 1, 1),
+            )?
+        };
+        let default_ao = unsafe {
+            upload_rgba_texture(
+                &ctx.gl,
+                &TextureData::new_linear(vec![255, 255, 255, 255], 1, 1),
+            )?
+        };
         Ok(Self {
             ctx,
             solid_program,
-            textured_program,
             vao,
             vbo,
             ebo,
             width: width.max(1),
             height: height.max(1),
+            tex_cache: HashMap::new(),
+            white_tex,
+            default_mr,
+            default_normal,
+            default_ao,
         })
+    }
+
+    fn ensure_image(&mut self, id: AssetId<Image>, images: &Assets<Image>, srgb: bool) {
+        if self.tex_cache.contains_key(&id) {
+            return;
+        }
+        let Some(img) = images.get(id) else {
+            return;
+        };
+        let Some(data) = image_to_texture(img, srgb) else {
+            return;
+        };
+        if let Err(e) = self.ctx.make_current() {
+            eprintln!("flo gl make_current: {e}");
+            return;
+        }
+        match unsafe { upload_rgba_texture(&self.ctx.gl, &data) } {
+            Ok(tex) => {
+                self.tex_cache.insert(id, tex);
+            }
+            Err(e) => eprintln!("flo gl tex: {e}"),
+        }
+    }
+
+    fn tex_or(&self, id: Option<AssetId<Image>>, fallback: glow::Texture) -> glow::Texture {
+        id.and_then(|i| self.tex_cache.get(&i).copied())
+            .unwrap_or(fallback)
     }
 
     fn draw(&mut self, frame: &ExtractedFrame) {
@@ -1221,60 +1347,119 @@ impl OpenGlScene {
                 if batch.indices.is_empty() {
                     continue;
                 }
-                let program = if batch.texture.is_some() {
-                    self.textured_program
-                } else {
-                    self.solid_program
-                };
+                let program = self.solid_program;
                 gl.use_program(Some(program));
-                let loc = gl.get_uniform_location(program, "u_view_proj");
-                gl.uniform_matrix_4_f32_slice(loc.as_ref(), false, &frame.view_proj.to_cols_array());
-                let light = [
-                    frame.light.light_dir[0],
-                    frame.light.light_dir[1],
-                    frame.light.light_dir[2],
-                    frame.light.light_strength,
-                ];
-                if let Some(u) = gl.get_uniform_location(program, "u_light_dir_strength") {
-                    gl.uniform_4_f32_slice(Some(&u), &light);
+                if let Some(u) = gl.get_uniform_location(program, "u_view_proj") {
+                    gl.uniform_matrix_4_f32_slice(
+                        Some(&u),
+                        false,
+                        &frame.view_proj.to_cols_array(),
+                    );
                 }
                 if let Some(u) = gl.get_uniform_location(program, "u_view_pos") {
                     gl.uniform_3_f32_slice(Some(&u), &frame.light.view_pos);
                 }
-                if let Some(u) = gl.get_uniform_location(program, "u_ambient") {
-                    gl.uniform_3_f32_slice(Some(&u), &frame.light.ambient);
+                if let Some(u) = gl.get_uniform_location(program, "u_ambient_exposure") {
+                    gl.uniform_4_f32_slice(
+                        Some(&u),
+                        &[
+                            frame.light.ambient[0],
+                            frame.light.ambient[1],
+                            frame.light.ambient[2],
+                            frame.light.exposure,
+                        ],
+                    );
                 }
-                let has_mr = batch.mr_texture.is_some();
-                let mat = [
-                    batch.roughness,
-                    batch.metallic,
-                    if batch.unlit { 1.0 } else { 0.0 },
-                    if has_mr { 1.0 } else { 0.0 },
-                ];
-                if let Some(u) = gl.get_uniform_location(program, "u_mat_params") {
-                    gl.uniform_4_f32_slice(Some(&u), &mat);
+                if let Some(u) = gl.get_uniform_location(program, "u_dir_dir") {
+                    gl.uniform_4_f32_slice(
+                        Some(&u),
+                        &[
+                            frame.light.dir_to_light[0],
+                            frame.light.dir_to_light[1],
+                            frame.light.dir_to_light[2],
+                            if frame.light.dir_active { 1.0 } else { 0.0 },
+                        ],
+                    );
+                }
+                if let Some(u) = gl.get_uniform_location(program, "u_dir_color") {
+                    gl.uniform_4_f32_slice(
+                        Some(&u),
+                        &[
+                            frame.light.dir_radiance[0],
+                            frame.light.dir_radiance[1],
+                            frame.light.dir_radiance[2],
+                            0.0,
+                        ],
+                    );
+                }
+                if let Some(u) = gl.get_uniform_location(program, "u_point_pos") {
+                    gl.uniform_4_f32_slice(
+                        Some(&u),
+                        &[
+                            frame.light.point_pos[0],
+                            frame.light.point_pos[1],
+                            frame.light.point_pos[2],
+                            frame.light.point_inv_range2,
+                        ],
+                    );
+                }
+                if let Some(u) = gl.get_uniform_location(program, "u_point_color") {
+                    gl.uniform_4_f32_slice(
+                        Some(&u),
+                        &[
+                            frame.light.point_radiance[0],
+                            frame.light.point_radiance[1],
+                            frame.light.point_radiance[2],
+                            if frame.light.point_active { 1.0 } else { 0.0 },
+                        ],
+                    );
+                }
+                if let Some(u) = gl.get_uniform_location(program, "u_mat_rmur") {
+                    gl.uniform_4_f32_slice(
+                        Some(&u),
+                        &[
+                            batch.roughness,
+                            batch.metallic,
+                            if batch.unlit { 1.0 } else { 0.0 },
+                            batch.reflectance,
+                        ],
+                    );
+                }
+                if let Some(u) = gl.get_uniform_location(program, "u_mat_flags") {
+                    gl.uniform_4_f32_slice(
+                        Some(&u),
+                        &[
+                            if batch.mr_id.is_some() { 1.0 } else { 0.0 },
+                            if batch.normal_id.is_some() { 1.0 } else { 0.0 },
+                            if batch.ao_id.is_some() { 1.0 } else { 0.0 },
+                            0.0,
+                        ],
+                    );
                 }
 
-                let mut tex_ids = Vec::new();
-                if let Some(ref td) = batch.texture {
-                    if let Ok(t) = upload_rgba_texture(gl, td) {
-                        gl.active_texture(glow::TEXTURE0);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                        if let Some(u) = gl.get_uniform_location(program, "u_base") {
-                            gl.uniform_1_i32(Some(&u), 0);
-                        }
-                        tex_ids.push(t);
-                    }
+                let base = self.tex_or(batch.base_id, self.white_tex);
+                let mr = self.tex_or(batch.mr_id, self.default_mr);
+                let nrm = self.tex_or(batch.normal_id, self.default_normal);
+                let ao = self.tex_or(batch.ao_id, self.default_ao);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(base));
+                if let Some(u) = gl.get_uniform_location(program, "baseMap") {
+                    gl.uniform_1_i32(Some(&u), 0);
                 }
-                if let Some(ref mrd) = batch.mr_texture {
-                    if let Ok(t) = upload_rgba_texture(gl, mrd) {
-                        gl.active_texture(glow::TEXTURE1);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                        if let Some(u) = gl.get_uniform_location(program, "u_mr") {
-                            gl.uniform_1_i32(Some(&u), 1);
-                        }
-                        tex_ids.push(t);
-                    }
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(mr));
+                if let Some(u) = gl.get_uniform_location(program, "mrMap") {
+                    gl.uniform_1_i32(Some(&u), 1);
+                }
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(nrm));
+                if let Some(u) = gl.get_uniform_location(program, "normalMap") {
+                    gl.uniform_1_i32(Some(&u), 2);
+                }
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(ao));
+                if let Some(u) = gl.get_uniform_location(program, "aoMap") {
+                    gl.uniform_1_i32(Some(&u), 3);
                 }
 
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
@@ -1289,21 +1474,11 @@ impl OpenGlScene {
                     bytemuck::cast_slice(&batch.indices),
                     glow::DYNAMIC_DRAW,
                 );
-
                 let mode = match batch.topology {
                     DrawTopology::Triangles => glow::TRIANGLES,
                     DrawTopology::Lines => glow::LINES,
                 };
-                gl.draw_elements(
-                    mode,
-                    batch.indices.len() as i32,
-                    glow::UNSIGNED_INT,
-                    0,
-                );
-
-                for t in tex_ids {
-                    gl.delete_texture(t);
-                }
+                gl.draw_elements(mode, batch.indices.len() as i32, glow::UNSIGNED_INT, 0);
             }
         }
         if let Err(e) = self.ctx.swap_buffers() {
@@ -1311,3 +1486,4 @@ impl OpenGlScene {
         }
     }
 }
+

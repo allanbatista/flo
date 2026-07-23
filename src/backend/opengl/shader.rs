@@ -51,5 +51,32 @@ unsafe fn compile_shader(
 pub fn load_shader_source(path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("read shader '{path}': {e}"))?;
-    Ok(src)
+    expand_includes(&src, "shaders")
+}
+
+/// Resolve `#include "rel"` from `include_root` (OpenGL has no GL_GOOGLE_include_directive).
+fn expand_includes(src: &str, include_root: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#include") {
+            let rest = rest.trim();
+            let name = rest
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .ok_or_else(|| format!("bad #include: {line}"))?;
+            let inc_path = format!("{include_root}/{name}");
+            let inc = std::fs::read_to_string(&inc_path)
+                .map_err(|e| format!("include '{inc_path}': {e}"))?;
+            let expanded = expand_includes(&inc, include_root)?;
+            out.push_str(&expanded);
+            if !expanded.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Ok(out)
 }

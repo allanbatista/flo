@@ -26,7 +26,7 @@ impl Texture {
         let texture_data = TextureData::new(pixels, width, height);
         Self::create(instance, device, physical_device, command_pool, queue, &texture_data)
     }
-    
+
     pub fn create(
         instance: &Instance,
         device: &ash::Device,
@@ -35,9 +35,13 @@ impl Texture {
         queue: vk::Queue,
         texture_data: &TextureData,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let format = if texture_data.srgb {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
         let image_size = (texture_data.width * texture_data.height * 4) as vk::DeviceSize;
-        
-        // Create staging buffer
+
         let (staging_buffer, staging_memory) = create_buffer(
             instance,
             device,
@@ -46,38 +50,35 @@ impl Texture {
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
-        
-        // Copy data to staging buffer
+
         unsafe {
             let data = device.map_memory(staging_memory, 0, image_size, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(texture_data.pixels.as_ptr(), data as *mut u8, image_size as usize);
             device.unmap_memory(staging_memory);
         }
-        
-        // Create image
+
         let (image, memory) = create_image(
             instance,
             device,
             physical_device,
             texture_data.width,
             texture_data.height,
-            vk::Format::R8G8B8A8_SRGB,
+            format,
             vk::ImageTiling::OPTIMAL,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
-        
-        // Transition image layout and copy buffer to image
+
         transition_image_layout(
             device,
             command_pool,
             queue,
             image,
-            vk::Format::R8G8B8A8_SRGB,
+            format,
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         )?;
-        
+
         copy_buffer_to_image(
             device,
             command_pool,
@@ -87,26 +88,24 @@ impl Texture {
             texture_data.width,
             texture_data.height,
         )?;
-        
+
         transition_image_layout(
             device,
             command_pool,
             queue,
             image,
-            vk::Format::R8G8B8A8_SRGB,
+            format,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         )?;
-        
-        // Cleanup staging buffer
+
         unsafe {
             device.destroy_buffer(staging_buffer, None);
             device.free_memory(staging_memory, None);
         }
-        
-        // Create image view
-        let view = create_image_view(device, image, vk::Format::R8G8B8A8_SRGB)?;
-        
+
+        let view = create_image_view(device, image, format)?;
+
         Ok(Self { image, memory, view })
     }
     

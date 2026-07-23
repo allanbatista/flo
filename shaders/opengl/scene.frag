@@ -1,36 +1,88 @@
 #version 330 core
 
-in vec3 fragPos;
-in vec3 fragNormal;
-in vec2 fragUV;
-in vec4 fragAlbedo;
-in vec4 fragLight;
-in vec3 fragViewPos;
-in vec3 fragAmbient;
-in vec4 fragMat;
+#include "common/pbr_lighting.glsl"
+#include "common/tonemap.glsl"
+
+uniform sampler2D baseMap;
+uniform sampler2D mrMap;
+uniform sampler2D normalMap;
+uniform sampler2D aoMap;
+
+in vec3 vPos;
+in vec3 vN;
+in vec2 vUV;
+in vec4 vAlbedo;
+in vec4 vT;
+in vec3 vViewPos;
+in vec4 vAmbientExposure;
+in vec4 vDirDir;
+in vec4 vDirColor;
+in vec4 vPointPos;
+in vec4 vPointColor;
+in vec4 vMatRmur;
+in vec4 vMatFlags;
 
 out vec4 outColor;
 
-vec3 shade(vec3 albedo, vec3 N, vec3 L, vec3 V, float strength, vec3 ambient,
-           float roughness, float metallic, float unlit) {
-    if (unlit > 0.5) return albedo;
-    N = normalize(N);
-    L = normalize(L);
-    V = normalize(V);
-    float ndl = max(dot(N, L), 0.0) * strength;
-    vec3 diffuse = albedo * (1.0 - metallic) * ndl;
-    vec3 H = normalize(L + V);
-    float rough = clamp(roughness, 0.04, 1.0);
-    float shininess = mix(256.0, 4.0, rough * rough);
-    float spec = pow(max(dot(N, H), 0.0), shininess) * strength * (1.0 - rough * 0.85);
-    vec3 f0 = mix(vec3(0.04), albedo, metallic);
-    float fre = pow(1.0 - max(dot(N, V), 0.0), 5.0);
-    vec3 F = f0 + (1.0 - f0) * fre;
-    return ambient * albedo + diffuse + F * spec;
+vec3 perturb_normal(vec3 N, vec3 T, float signBit, vec3 mapN) {
+    vec3 B = cross(N, T) * signBit;
+    mat3 TBN = mat3(normalize(T), normalize(B), normalize(N));
+    return normalize(TBN * mapN);
 }
 
 void main() {
-    vec3 color = shade(fragAlbedo.rgb, fragNormal, fragLight.xyz, fragViewPos - fragPos,
-                       fragLight.w, fragAmbient, fragMat.x, fragMat.y, fragMat.z);
-    outColor = vec4(color, fragAlbedo.a);
+    vec4 baseSample = texture(baseMap, vUV);
+    vec4 base = baseSample * vAlbedo;
+
+    float perceptualRoughness = vMatRmur.x;
+    float metallic = vMatRmur.y;
+    float unlit = vMatRmur.z;
+    float reflectance = vMatRmur.w;
+
+    if (vMatFlags.x > 0.5) {
+        vec3 mr = texture(mrMap, vUV).rgb;
+        perceptualRoughness = clamp(mr.g * vMatRmur.x, 0.089, 1.0);
+        metallic = clamp(mr.b * vMatRmur.y, 0.0, 1.0);
+    }
+
+    float ao = 1.0;
+    if (vMatFlags.z > 0.5) {
+        ao = texture(aoMap, vUV).r;
+    }
+
+    vec3 N = normalize(vN);
+    if (vMatFlags.y > 0.5) {
+        vec3 mapN = texture(normalMap, vUV).xyz * 2.0 - 1.0;
+        vec3 T = normalize(vT.xyz);
+        T = normalize(T - N * dot(N, T));
+        N = perturb_normal(N, T, vT.w, mapN);
+    }
+
+    if (unlit > 0.5) {
+        outColor = vec4(tonemap_display(base.rgb), base.a);
+        return;
+    }
+
+    vec3 V = normalize(vViewPos - vPos);
+    vec3 ambient = vAmbientExposure.rgb;
+    float exposure = vAmbientExposure.w;
+
+    vec3 color = pbr_ambient(base.rgb, ambient, ao);
+
+    if (vDirDir.w > 0.5) {
+        vec3 L = normalize(vDirDir.xyz);
+        color += pbr_light_direct(N, V, L, base.rgb, metallic, perceptualRoughness, reflectance, vDirColor.rgb);
+    }
+
+    if (vPointColor.w > 0.5) {
+        vec3 toLight = vPointPos.xyz - vPos;
+        float distSq = dot(toLight, toLight);
+        float att = getDistanceAttenuation(distSq, vPointPos.w);
+        vec3 L = toLight * inversesqrt(max(distSq, 1e-6));
+        vec3 radiance = vPointColor.rgb * att;
+        color += pbr_light_direct(N, V, L, base.rgb, metallic, perceptualRoughness, reflectance, radiance);
+    }
+
+    color = tonemap_display(color * exposure);
+    outColor = vec4(color, base.a);
 }

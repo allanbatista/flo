@@ -13,10 +13,11 @@ use bevy::light::LightPlugin;
 use bevy::gizmos::GizmoPlugin;
 use bevy::camera::CameraPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::scene::ScenePlugin;
 use bevy::transform::TransformPlugin;
 use bevy::animation::AnimationPlugin;
-use bevy::winit::WinitPlugin;
+use bevy::winit::{WinitPlugin, WinitSettings};
 use bevy::a11y::AccessibilityPlugin;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::KeyboardFocusLost;
@@ -41,7 +42,9 @@ impl Default for FloWindowConfig {
             width: 1280.0,
             height: 720.0,
             title: "Flo".into(),
-            present_mode: PresentMode::Immediate,
+            // Prefer no-vsync without panicking when Immediate is unavailable
+            // (Immediate → Mailbox → Fifo fallback). See PresentMode docs.
+            present_mode: PresentMode::AutoNoVsync,
         }
     }
 }
@@ -96,6 +99,9 @@ impl Plugin for FloPlugin {
         app.insert_resource(FloConfig { engine, backend })
             .add_message::<KeyboardFocusLost>();
 
+        // Continuous event loop even when unfocused (no 60 Hz low-power throttle).
+        app.insert_resource(WinitSettings::continuous());
+
         match engine {
             RenderEngine::Bevy => {
                 app.add_plugins((
@@ -106,6 +112,8 @@ impl Plugin for FloPlugin {
                             title: window.title.clone(),
                             resolution: (window.width as u32, window.height as u32).into(),
                             present_mode: window.present_mode,
+                            // Lower latency; does not cap FPS by itself.
+                            desired_maximum_frame_latency: Some(std::num::NonZero::new(2).unwrap()),
                             ..default()
                         }),
                         ..default()
@@ -127,7 +135,13 @@ impl Plugin for FloPlugin {
                         PbrPlugin::default(),
                         GizmoPlugin,
                     ),
-                ));
+                ))
+                // Match Flo GLSL tonemap (ACES fitted). Default Camera3d is TonyMcMapface.
+                .add_systems(PostStartup, align_bevy_tonemapping);
+                println!(
+                    "flo: bevy present_mode={:?} winit=Continuous tonemap=AcesFitted",
+                    window.present_mode
+                );
             }
             RenderEngine::Flo => {
                 app.add_plugins((
@@ -138,6 +152,7 @@ impl Plugin for FloPlugin {
                             title: window.title,
                             resolution: (window.width as u32, window.height as u32).into(),
                             present_mode: window.present_mode,
+                            desired_maximum_frame_latency: Some(std::num::NonZero::new(2).unwrap()),
                             ..default()
                         }),
                         ..default()
@@ -172,6 +187,13 @@ impl Plugin for FloPlugin {
                 .add_systems(Last, flo_render_scene);
             }
         }
+    }
+}
+
+/// Align Bevy camera tonemap with Flo (`shaders/common/tonemap.glsl` ACES fitted).
+fn align_bevy_tonemapping(mut cameras: Query<&mut Tonemapping, With<Camera3d>>) {
+    for mut tonemap in &mut cameras {
+        *tonemap = Tonemapping::AcesFitted;
     }
 }
 

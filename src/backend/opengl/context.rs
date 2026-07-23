@@ -82,7 +82,16 @@ impl GlContext {
                 .unwrap_or(std::ptr::null())
         }));
 
-        println!("flo opengl: {}", gl.get_parameter_string(glow::VERSION));
+        // Match Vulkan swapchain B8G8R8A8_SRGB: fragment writes linear, GPU encodes sRGB.
+        // Without this, tonemap output is written as raw bytes and looks washed vs Vulkan.
+        unsafe {
+            gl.enable(glow::FRAMEBUFFER_SRGB);
+        }
+
+        println!(
+            "flo opengl: {} (FRAMEBUFFER_SRGB on)",
+            gl.get_parameter_string(glow::VERSION)
+        );
 
         Ok(Self {
             gl,

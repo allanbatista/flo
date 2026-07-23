@@ -88,10 +88,16 @@ pub unsafe fn upload_rgba_texture(
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+    // sRGB base color vs linear data maps (MR/normal/AO)
+    let internal = if data.srgb {
+        glow::SRGB8_ALPHA8 as i32
+    } else {
+        glow::RGBA8 as i32
+    };
     gl.tex_image_2d(
         glow::TEXTURE_2D,
         0,
-        glow::RGBA as i32,
+        internal,
         data.width as i32,
         data.height as i32,
         0,

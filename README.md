@@ -33,18 +33,27 @@ cargo run --release --example egui
 
 Examples only spawn Bevy ECS scenes + `FloPlugin`. Render choice lives in the plugin.
 
-**Parity:** same Bevy scene for both engines. Flo approximates PBR with Lambert/unlit + base-color textures (not full metallic/roughness/tonemap).
+**Parity goal:** same Bevy ECS scene; Flo implements **Bevy-compatible** algorithms (not Blinn-Phong hacks):
 
-| Example | Flo extract |
-|---------|-------------|
-| triangle, cube | yes |
-| wireframe_cube | LineList |
-| grapes, grapes_1000, aula | Mesh3d + base_color_texture |
-| fluid_sim | walls textured; water/sky via `FloSurface` + `FloDynamicMesh` |
-| mannequin_animation | CPU skinning |
-| egui | 3D only on Flo; use `BACKEND=bevy` for bevy_egui UI |
+- GGX + Smith G + Schlick F (from Bevy/Filament `pbr_lighting`)
+- Multi-light: 1× directional (`color×illuminance`) + 1× point (`I/4π` + range attenuation)
+- Ambient: `GlobalAmbientLight` color×brightness (default brightness 80)
+- Exposure: Bevy `Exposure::BLENDER` (`ev100=9.7`)
+- Maps: base (sRGB), MR + normal + AO (**linear**); tangents for normal mapping
+- Tonemap: ACES fitted (LUT-free). Stock Bevy uses TonyMcMapface by default — for closer A/B set `Tonemapping::AcesFitted` on the camera
 
-Set `BEVY_ASSET_ROOT` if assets fail to load when running the binary outside `cargo run`.
+Vulkan and OpenGL Flo share `shaders/common/pbr_lighting.glsl` + `tonemap.glsl`.
+
+| Example | Flo path |
+|---------|----------|
+| triangle, cube | PBR / unlit |
+| wireframe_cube | LineList + PBR shader |
+| grapes, grapes_1000, aula | full StandardMaterial maps |
+| fluid_sim | walls PBR; water/sky `FloSurface` |
+| mannequin_animation | CPU skin + PBR |
+| egui | 3D only on Flo; UI → `BACKEND=bevy` |
+
+Set `BEVY_ASSET_ROOT` if assets fail outside `cargo run`.
 
 ```toml
 # Cargo.toml (consumer)
