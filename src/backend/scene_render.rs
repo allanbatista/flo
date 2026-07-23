@@ -30,12 +30,17 @@ pub enum DrawTopology {
     Lines,
 }
 
-/// One GPU draw (world-space verts; PBR in fragment).
-/// Textures are referenced by AssetId — GPU upload is cached, never per-frame.
+/// One GPU draw. Static meshes keep **local-space** verts in a GPU cache (`mesh_id`);
+/// only `model` changes per instance. Dynamic/skinned fill `vertices` (world space, model=I).
 pub struct DrawBatch {
     pub topology: DrawTopology,
+    /// Static: reuse GPU mesh by asset id (no per-frame vertex upload).
+    pub mesh_id: Option<AssetId<Mesh>>,
+    /// Dynamic only (empty when `mesh_id` is set).
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    pub model: Mat4,
+    pub albedo: [f32; 4],
     pub base_id: Option<AssetId<Image>>,
     pub mr_id: Option<AssetId<Image>>,
     pub normal_id: Option<AssetId<Image>>,
@@ -72,11 +77,12 @@ pub struct ExtractedFrame {
     pub batches: Vec<DrawBatch>,
 }
 
-/// Matches `shaders/scene.vert` push layout (192 bytes).
+/// Matches `shaders/scene.vert` push layout (256 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ScenePush {
     view_proj: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
     view_pos_pad: [f32; 4],
     ambient_exposure: [f32; 4],
     dir_dir: [f32; 4],
@@ -84,13 +90,18 @@ struct ScenePush {
     point_pos_invr2: [f32; 4],
     point_color: [f32; 4],
     mat_rmur: [f32; 4],
-    mat_flags: [f32; 4],
+    /// x = flags (bit0 mr, bit1 normal, bit2 ao), yzw = albedo.rgb
+    mat_flags_albedo: [f32; 4],
 }
 
 impl ScenePush {
     fn new(view_proj: Mat4, light: &FrameLight, batch: &DrawBatch) -> Self {
+        let flags = (batch.mr_id.is_some() as u32)
+            | ((batch.normal_id.is_some() as u32) << 1)
+            | ((batch.ao_id.is_some() as u32) << 2);
         Self {
             view_proj: view_proj.to_cols_array_2d(),
+            model: batch.model.to_cols_array_2d(),
             view_pos_pad: [
                 light.view_pos[0],
                 light.view_pos[1],
@@ -133,11 +144,11 @@ impl ScenePush {
                 if batch.unlit { 1.0 } else { 0.0 },
                 batch.reflectance,
             ],
-            mat_flags: [
-                if batch.mr_id.is_some() { 1.0 } else { 0.0 },
-                if batch.normal_id.is_some() { 1.0 } else { 0.0 },
-                if batch.ao_id.is_some() { 1.0 } else { 0.0 },
-                0.0,
+            mat_flags_albedo: [
+                flags as f32,
+                batch.albedo[0],
+                batch.albedo[1],
+                batch.albedo[2],
             ],
         }
     }
@@ -206,9 +217,9 @@ impl FloSceneRenderer {
     fn render_extracted(&mut self, frame: &ExtractedFrame) {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
-            SceneGpu::Vulkan(gpu) => gpu.draw(frame),
+            SceneGpu::Vulkan(gpu) => gpu.draw(frame, &self.mesh_cache),
             #[cfg(feature = "opengl")]
-            SceneGpu::OpenGl(gpu) => gpu.draw(frame),
+            SceneGpu::OpenGl(gpu) => gpu.draw(frame, &self.mesh_cache),
         }
     }
 
@@ -349,23 +360,26 @@ pub fn flo_render_scene(
             renderer.ensure_image(id, &images, false);
         }
 
-        let dynamic = dynamic.is_some() || skinned.is_some();
+        let is_dynamic = dynamic.is_some() || skinned.is_some();
         let id = mesh3d.0.id();
+        let model = tf.to_matrix();
 
-        if dynamic {
-            // Dynamic path: rebuild CPU mesh each frame.
+        if is_dynamic {
+            // Skinned / dynamic: CPU path (world-space verts, model = I).
             let Some(local_mesh) = mesh_data_from_bevy(bevy_mesh) else {
                 continue;
             };
-            let model = tf.to_matrix();
             let joint_mats =
                 skinned.and_then(|s| build_joint_matrices(s, &joint_tf, &inverse_bindposes));
             let (vertices, indices) =
-                transform_mesh(&local_mesh, model, joint_mats.as_deref(), bevy_mesh, mat.albedo);
+                transform_mesh(&local_mesh, model, joint_mats.as_deref(), bevy_mesh);
             batches.push(DrawBatch {
                 topology,
+                mesh_id: None,
                 vertices,
                 indices,
+                model: Mat4::IDENTITY,
+                albedo: mat.albedo,
                 base_id: mat.base_id,
                 mr_id: mat.mr_id,
                 normal_id: mat.normal_id,
@@ -376,23 +390,22 @@ pub fn flo_render_scene(
                 unlit: mat.unlit,
             });
         } else {
+            // Static: cache local mesh once; GPU applies `model` in the VS.
             if !renderer.mesh_cache.contains_key(&id) {
                 if let Some(data) = mesh_data_from_bevy(bevy_mesh) {
                     renderer.mesh_cache.insert(id, data);
                 }
             }
-            let Some(local_mesh) = renderer.mesh_cache.get(&id) else {
+            if !renderer.mesh_cache.contains_key(&id) {
                 continue;
-            };
-            let model = tf.to_matrix();
-            let joint_mats =
-                skinned.and_then(|s| build_joint_matrices(s, &joint_tf, &inverse_bindposes));
-            let (vertices, indices) =
-                transform_mesh(local_mesh, model, joint_mats.as_deref(), bevy_mesh, mat.albedo);
+            }
             batches.push(DrawBatch {
                 topology,
-                vertices,
-                indices,
+                mesh_id: Some(id),
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                model,
+                albedo: mat.albedo,
                 base_id: mat.base_id,
                 mr_id: mat.mr_id,
                 normal_id: mat.normal_id,
@@ -417,7 +430,6 @@ fn transform_mesh(
     model: Mat4,
     joint_mats: Option<&[Mat4]>,
     bevy_mesh: &Mesh,
-    albedo: [f32; 4],
 ) -> (Vec<Vertex>, Vec<u32>) {
     let mut vertices = Vec::with_capacity(local_mesh.vertices.len());
     for (i, v) in local_mesh.vertices.iter().enumerate() {
@@ -436,7 +448,6 @@ fn transform_mesh(
         let t = Vec3::from_array([v.tangent[0], v.tangent[1], v.tangent[2]]);
         let tw = Mat3::from_mat4(model).mul_vec3(t).normalize_or_zero();
         out.tangent = [tw.x, tw.y, tw.z, v.tangent[3]];
-        out.color = albedo;
         vertices.push(out);
     }
     (vertices, local_mesh.indices.clone())
@@ -701,6 +712,15 @@ fn mesh_data_from_bevy(mesh: &Mesh) -> Option<MeshData> {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "vulkan")]
+struct VulkanGpuMesh {
+    vertex_buffer: vk::Buffer,
+    vertex_memory: vk::DeviceMemory,
+    index_buffer: vk::Buffer,
+    index_memory: vk::DeviceMemory,
+    index_count: u32,
+}
+
+#[cfg(feature = "vulkan")]
 struct VulkanScene {
     core: super::vulkan::common::VulkanCore,
     solid_pipeline: vk::Pipeline,
@@ -719,6 +739,9 @@ struct VulkanScene {
     tex_cache: HashMap<AssetId<Image>, Texture>,
     /// Cached descriptor sets for material texture combos.
     set_cache: HashMap<[Option<AssetId<Image>>; 4], vk::DescriptorSet>,
+    /// Local-space mesh GPU buffers (static path).
+    gpu_mesh_cache: HashMap<AssetId<Mesh>, VulkanGpuMesh>,
+    /// Stream buffers for dynamic/skinned batches.
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
     index_buffer: vk::Buffer,
@@ -910,6 +933,7 @@ impl VulkanScene {
             white_set,
             tex_cache: HashMap::new(),
             set_cache: HashMap::new(),
+            gpu_mesh_cache: HashMap::new(),
             vertex_buffer,
             vertex_memory,
             index_buffer,
@@ -917,6 +941,59 @@ impl VulkanScene {
             capacity_vertices: 256,
             capacity_indices: 256,
         })
+    }
+
+    fn ensure_gpu_mesh(
+        &mut self,
+        id: AssetId<Mesh>,
+        cpu: &MeshData,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.gpu_mesh_cache.contains_key(&id) {
+            return Ok(());
+        }
+        let v_size = (std::mem::size_of::<Vertex>() * cpu.vertices.len().max(1)) as u64;
+        let i_size = (std::mem::size_of::<u32>() * cpu.indices.len().max(1)) as u64;
+        let (vertex_buffer, vertex_memory) =
+            create_host_buffer(&self.core, v_size, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        let (index_buffer, index_memory) =
+            create_host_buffer(&self.core, i_size, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        unsafe {
+            if !cpu.vertices.is_empty() {
+                let ptr = self
+                    .core
+                    .device
+                    .map_memory(vertex_memory, 0, v_size, vk::MemoryMapFlags::empty())?;
+                std::ptr::copy_nonoverlapping(
+                    cpu.vertices.as_ptr() as *const u8,
+                    ptr as *mut u8,
+                    std::mem::size_of_val(cpu.vertices.as_slice()),
+                );
+                self.core.device.unmap_memory(vertex_memory);
+            }
+            if !cpu.indices.is_empty() {
+                let ptr = self
+                    .core
+                    .device
+                    .map_memory(index_memory, 0, i_size, vk::MemoryMapFlags::empty())?;
+                std::ptr::copy_nonoverlapping(
+                    cpu.indices.as_ptr() as *const u8,
+                    ptr as *mut u8,
+                    std::mem::size_of_val(cpu.indices.as_slice()),
+                );
+                self.core.device.unmap_memory(index_memory);
+            }
+        }
+        self.gpu_mesh_cache.insert(
+            id,
+            VulkanGpuMesh {
+                vertex_buffer,
+                vertex_memory,
+                index_buffer,
+                index_memory,
+                index_count: cpu.indices.len() as u32,
+            },
+        );
+        Ok(())
     }
 
     fn ensure_image(&mut self, id: AssetId<Image>, images: &Assets<Image>, srgb: bool) {
@@ -1012,77 +1089,78 @@ impl VulkanScene {
         Ok(())
     }
 
-    fn draw(&mut self, frame: &ExtractedFrame) {
-        // Merge batches into host-visible VBO/IBO (cheap vs texture upload).
-        let mut all_v = Vec::new();
-        let mut all_i = Vec::new();
-        struct Range {
-            topology: DrawTopology,
-            batch_idx: usize,
-            i_first: u32,
-            i_count: u32,
+    fn draw(&mut self, frame: &ExtractedFrame, mesh_cache: &HashMap<AssetId<Mesh>, MeshData>) {
+        // Ensure static GPU meshes once; pack dynamic verts into stream buffer.
+        let mut dyn_v = Vec::new();
+        let mut dyn_i = Vec::new();
+        enum DrawSrc {
+            Static(AssetId<Mesh>),
+            Dynamic { i_first: u32, i_count: u32 },
         }
-        let mut ranges = Vec::new();
+        let mut draws: Vec<(usize, DrawSrc, DrawTopology)> = Vec::new();
 
         for (bi, batch) in frame.batches.iter().enumerate() {
-            if batch.indices.is_empty() || batch.vertices.is_empty() {
-                continue;
+            if let Some(mid) = batch.mesh_id {
+                let Some(cpu) = mesh_cache.get(&mid) else {
+                    continue;
+                };
+                if let Err(e) = self.ensure_gpu_mesh(mid, cpu) {
+                    eprintln!("flo vulkan mesh cache: {e}");
+                    continue;
+                }
+                draws.push((bi, DrawSrc::Static(mid), batch.topology));
+            } else {
+                if batch.indices.is_empty() || batch.vertices.is_empty() {
+                    continue;
+                }
+                let v_off = dyn_v.len() as u32;
+                let i_first = dyn_i.len() as u32;
+                dyn_v.extend_from_slice(&batch.vertices);
+                for idx in &batch.indices {
+                    dyn_i.push(v_off + *idx);
+                }
+                draws.push((
+                    bi,
+                    DrawSrc::Dynamic {
+                        i_first,
+                        i_count: batch.indices.len() as u32,
+                    },
+                    batch.topology,
+                ));
             }
-            let v_off = all_v.len() as u32;
-            let i_first = all_i.len() as u32;
-            all_v.extend_from_slice(&batch.vertices);
-            for idx in &batch.indices {
-                all_i.push(v_off + *idx);
-            }
-            ranges.push(Range {
-                topology: batch.topology,
-                batch_idx: bi,
-                i_first,
-                i_count: batch.indices.len() as u32,
-            });
         }
 
-        if let Err(e) = self.ensure_capacity(all_v.len().max(1), all_i.len().max(1)) {
-            eprintln!("flo vulkan capacity: {e}");
-            return;
-        }
-
-        unsafe {
-            if !all_v.is_empty() {
-                let size = (std::mem::size_of::<Vertex>() * all_v.len()) as u64;
+        if !dyn_v.is_empty() {
+            if let Err(e) = self.ensure_capacity(dyn_v.len(), dyn_i.len()) {
+                eprintln!("flo vulkan capacity: {e}");
+                return;
+            }
+            unsafe {
+                let size = (std::mem::size_of::<Vertex>() * dyn_v.len()) as u64;
                 let ptr = self
                     .core
                     .device
                     .map_memory(self.vertex_memory, 0, size, vk::MemoryMapFlags::empty())
                     .expect("map vb");
                 std::ptr::copy_nonoverlapping(
-                    all_v.as_ptr() as *const u8,
+                    dyn_v.as_ptr() as *const u8,
                     ptr as *mut u8,
                     size as usize,
                 );
                 self.core.device.unmap_memory(self.vertex_memory);
-            }
-            if !all_i.is_empty() {
-                let size = (std::mem::size_of::<u32>() * all_i.len()) as u64;
+                let size = (std::mem::size_of::<u32>() * dyn_i.len()) as u64;
                 let ptr = self
                     .core
                     .device
                     .map_memory(self.index_memory, 0, size, vk::MemoryMapFlags::empty())
                     .expect("map ib");
                 std::ptr::copy_nonoverlapping(
-                    all_i.as_ptr() as *const u8,
+                    dyn_i.as_ptr() as *const u8,
                     ptr as *mut u8,
                     size as usize,
                 );
                 self.core.device.unmap_memory(self.index_memory);
             }
-        }
-
-        // Resolve descriptor sets from cache (no texture recreate).
-        let mut sets: Vec<vk::DescriptorSet> = Vec::with_capacity(ranges.len());
-        for r in &ranges {
-            let batch = &frame.batches[r.batch_idx];
-            sets.push(self.descriptor_for_batch(batch));
         }
 
         let image_index = match self.core.begin_frame() {
@@ -1095,6 +1173,12 @@ impl VulkanScene {
 
         let cb = self.core.command_buffers[image_index as usize];
         let fb = self.core.framebuffers[image_index as usize];
+
+        // Descriptor sets resolved before recording (may allocate).
+        let sets: Vec<vk::DescriptorSet> = draws
+            .iter()
+            .map(|(bi, _, _)| self.descriptor_for_batch(&frame.batches[*bi]))
+            .collect();
 
         unsafe {
             let begin_info = vk::CommandBufferBeginInfo::default();
@@ -1128,32 +1212,38 @@ impl VulkanScene {
                 .device
                 .cmd_begin_render_pass(cb, &rp_info, vk::SubpassContents::INLINE);
 
-            if !all_v.is_empty() {
-                self.core
-                    .device
-                    .cmd_bind_vertex_buffers(cb, 0, &[self.vertex_buffer], &[0]);
-                self.core.device.cmd_bind_index_buffer(
-                    cb,
-                    self.index_buffer,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-            }
-
-            for (ri, r) in ranges.iter().enumerate() {
-                let batch = &frame.batches[r.batch_idx];
+            for (ri, (bi, src, topology)) in draws.iter().enumerate() {
+                let batch = &frame.batches[*bi];
                 let push = ScenePush::new(frame.view_proj, &frame.light, batch);
                 let push_bytes = bytemuck::bytes_of(&push);
-                let (pipeline, layout) = match r.topology {
+                let (pipeline, layout) = match topology {
                     DrawTopology::Lines => (self.line_pipeline, self.line_layout),
                     DrawTopology::Triangles => (self.solid_pipeline, self.solid_layout),
                 };
-                let set = sets[ri];
+
+                let (vb, ib, i_first, i_count) = match src {
+                    DrawSrc::Static(mid) => {
+                        let g = &self.gpu_mesh_cache[mid];
+                        (g.vertex_buffer, g.index_buffer, 0u32, g.index_count)
+                    }
+                    DrawSrc::Dynamic { i_first, i_count } => {
+                        (self.vertex_buffer, self.index_buffer, *i_first, *i_count)
+                    }
+                };
 
                 self.core.device.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
                     pipeline,
+                );
+                self.core
+                    .device
+                    .cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+                self.core.device.cmd_bind_index_buffer(
+                    cb,
+                    ib,
+                    0,
+                    vk::IndexType::UINT32,
                 );
                 self.core.device.cmd_push_constants(
                     cb,
@@ -1167,12 +1257,12 @@ impl VulkanScene {
                     vk::PipelineBindPoint::GRAPHICS,
                     layout,
                     0,
-                    &[set],
+                    &[sets[ri]],
                     &[],
                 );
                 self.core
                     .device
-                    .cmd_draw_indexed(cb, r.i_count, 1, r.i_first, 0, 0);
+                    .cmd_draw_indexed(cb, i_count, 1, i_first, 0, 0);
             }
 
             self.core.device.cmd_end_render_pass(cb);
@@ -1208,15 +1298,25 @@ fn create_host_buffer(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "opengl")]
+struct OpenGlGpuMesh {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    ebo: glow::Buffer,
+    index_count: i32,
+}
+
+#[cfg(feature = "opengl")]
 struct OpenGlScene {
     ctx: super::opengl::context::GlContext,
     solid_program: glow::Program,
+    /// Stream VAO for dynamic batches.
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     width: u32,
     height: u32,
     tex_cache: HashMap<AssetId<Image>, glow::Texture>,
+    gpu_mesh_cache: HashMap<AssetId<Mesh>, OpenGlGpuMesh>,
     white_tex: glow::Texture,
     default_mr: glow::Texture,
     default_normal: glow::Texture,
@@ -1227,6 +1327,21 @@ struct OpenGlScene {
 use glow::HasContext;
 #[cfg(feature = "opengl")]
 use super::opengl::advanced::{create_context, load_program, upload_rgba_texture};
+
+#[cfg(feature = "opengl")]
+unsafe fn gl_setup_vertex_attribs(gl: &glow::Context) {
+    let stride = std::mem::size_of::<Vertex>() as i32;
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+    gl.enable_vertex_attrib_array(1);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 24);
+    gl.enable_vertex_attrib_array(3);
+    gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, stride, 32);
+    gl.enable_vertex_attrib_array(4);
+    gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 48);
+}
 
 #[cfg(feature = "opengl")]
 impl OpenGlScene {
@@ -1248,17 +1363,7 @@ impl OpenGlScene {
             let ebo = gl.create_buffer().map_err(|e| e.to_string())?;
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let stride = std::mem::size_of::<Vertex>() as i32;
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
-            gl.enable_vertex_attrib_array(2);
-            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 24);
-            gl.enable_vertex_attrib_array(3);
-            gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, stride, 32);
-            gl.enable_vertex_attrib_array(4);
-            gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 48);
+            gl_setup_vertex_attribs(gl);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
             gl.enable(glow::DEPTH_TEST);
             gl.enable(glow::BLEND);
@@ -1296,11 +1401,65 @@ impl OpenGlScene {
             width: width.max(1),
             height: height.max(1),
             tex_cache: HashMap::new(),
+            gpu_mesh_cache: HashMap::new(),
             white_tex,
             default_mr,
             default_normal,
             default_ao,
         })
+    }
+
+    fn ensure_gpu_mesh(&mut self, id: AssetId<Mesh>, cpu: &MeshData) {
+        if self.gpu_mesh_cache.contains_key(&id) {
+            return;
+        }
+        let gl = &self.ctx.gl;
+        unsafe {
+            let vao = match gl.create_vertex_array() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("flo gl mesh vao: {e}");
+                    return;
+                }
+            };
+            let vbo = match gl.create_buffer() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("flo gl mesh vbo: {e}");
+                    return;
+                }
+            };
+            let ebo = match gl.create_buffer() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("flo gl mesh ebo: {e}");
+                    return;
+                }
+            };
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&cpu.vertices),
+                glow::STATIC_DRAW,
+            );
+            gl_setup_vertex_attribs(gl);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&cpu.indices),
+                glow::STATIC_DRAW,
+            );
+            self.gpu_mesh_cache.insert(
+                id,
+                OpenGlGpuMesh {
+                    vao,
+                    vbo,
+                    ebo,
+                    index_count: cpu.indices.len() as i32,
+                },
+            );
+        }
     }
 
     fn ensure_image(&mut self, id: AssetId<Image>, images: &Assets<Image>, srgb: bool) {
@@ -1330,88 +1489,107 @@ impl OpenGlScene {
             .unwrap_or(fallback)
     }
 
-    fn draw(&mut self, frame: &ExtractedFrame) {
+    fn draw(&mut self, frame: &ExtractedFrame, mesh_cache: &HashMap<AssetId<Mesh>, MeshData>) {
         if let Err(e) = self.ctx.make_current() {
             eprintln!("flo opengl make_current: {e}");
             return;
         }
+        // Ensure static meshes before borrow of gl for draw loop.
+        for batch in &frame.batches {
+            if let Some(mid) = batch.mesh_id {
+                if let Some(cpu) = mesh_cache.get(&mid) {
+                    self.ensure_gpu_mesh(mid, cpu);
+                }
+            }
+        }
+
         let gl = &self.ctx.gl;
         unsafe {
             gl.viewport(0, 0, self.width as i32, self.height as i32);
             let c = CLEAR_COLOR_DEFAULT;
             gl.clear_color(c[0], c[1], c[2], c[3]);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-            gl.bind_vertex_array(Some(self.vao));
+
+            let program = self.solid_program;
+            gl.use_program(Some(program));
+
+            // Frame uniforms once.
+            if let Some(u) = gl.get_uniform_location(program, "u_view_proj") {
+                gl.uniform_matrix_4_f32_slice(
+                    Some(&u),
+                    false,
+                    &frame.view_proj.to_cols_array(),
+                );
+            }
+            if let Some(u) = gl.get_uniform_location(program, "u_view_pos") {
+                gl.uniform_3_f32_slice(Some(&u), &frame.light.view_pos);
+            }
+            if let Some(u) = gl.get_uniform_location(program, "u_ambient_exposure") {
+                gl.uniform_4_f32_slice(
+                    Some(&u),
+                    &[
+                        frame.light.ambient[0],
+                        frame.light.ambient[1],
+                        frame.light.ambient[2],
+                        frame.light.exposure,
+                    ],
+                );
+            }
+            if let Some(u) = gl.get_uniform_location(program, "u_dir_dir") {
+                gl.uniform_4_f32_slice(
+                    Some(&u),
+                    &[
+                        frame.light.dir_to_light[0],
+                        frame.light.dir_to_light[1],
+                        frame.light.dir_to_light[2],
+                        if frame.light.dir_active { 1.0 } else { 0.0 },
+                    ],
+                );
+            }
+            if let Some(u) = gl.get_uniform_location(program, "u_dir_color") {
+                gl.uniform_4_f32_slice(
+                    Some(&u),
+                    &[
+                        frame.light.dir_radiance[0],
+                        frame.light.dir_radiance[1],
+                        frame.light.dir_radiance[2],
+                        0.0,
+                    ],
+                );
+            }
+            if let Some(u) = gl.get_uniform_location(program, "u_point_pos") {
+                gl.uniform_4_f32_slice(
+                    Some(&u),
+                    &[
+                        frame.light.point_pos[0],
+                        frame.light.point_pos[1],
+                        frame.light.point_pos[2],
+                        frame.light.point_inv_range2,
+                    ],
+                );
+            }
+            if let Some(u) = gl.get_uniform_location(program, "u_point_color") {
+                gl.uniform_4_f32_slice(
+                    Some(&u),
+                    &[
+                        frame.light.point_radiance[0],
+                        frame.light.point_radiance[1],
+                        frame.light.point_radiance[2],
+                        if frame.light.point_active { 1.0 } else { 0.0 },
+                    ],
+                );
+            }
 
             for batch in &frame.batches {
-                if batch.indices.is_empty() {
-                    continue;
-                }
-                let program = self.solid_program;
-                gl.use_program(Some(program));
-                if let Some(u) = gl.get_uniform_location(program, "u_view_proj") {
+                let flags = (batch.mr_id.is_some() as u32)
+                    | ((batch.normal_id.is_some() as u32) << 1)
+                    | ((batch.ao_id.is_some() as u32) << 2);
+
+                if let Some(u) = gl.get_uniform_location(program, "u_model") {
                     gl.uniform_matrix_4_f32_slice(
                         Some(&u),
                         false,
-                        &frame.view_proj.to_cols_array(),
-                    );
-                }
-                if let Some(u) = gl.get_uniform_location(program, "u_view_pos") {
-                    gl.uniform_3_f32_slice(Some(&u), &frame.light.view_pos);
-                }
-                if let Some(u) = gl.get_uniform_location(program, "u_ambient_exposure") {
-                    gl.uniform_4_f32_slice(
-                        Some(&u),
-                        &[
-                            frame.light.ambient[0],
-                            frame.light.ambient[1],
-                            frame.light.ambient[2],
-                            frame.light.exposure,
-                        ],
-                    );
-                }
-                if let Some(u) = gl.get_uniform_location(program, "u_dir_dir") {
-                    gl.uniform_4_f32_slice(
-                        Some(&u),
-                        &[
-                            frame.light.dir_to_light[0],
-                            frame.light.dir_to_light[1],
-                            frame.light.dir_to_light[2],
-                            if frame.light.dir_active { 1.0 } else { 0.0 },
-                        ],
-                    );
-                }
-                if let Some(u) = gl.get_uniform_location(program, "u_dir_color") {
-                    gl.uniform_4_f32_slice(
-                        Some(&u),
-                        &[
-                            frame.light.dir_radiance[0],
-                            frame.light.dir_radiance[1],
-                            frame.light.dir_radiance[2],
-                            0.0,
-                        ],
-                    );
-                }
-                if let Some(u) = gl.get_uniform_location(program, "u_point_pos") {
-                    gl.uniform_4_f32_slice(
-                        Some(&u),
-                        &[
-                            frame.light.point_pos[0],
-                            frame.light.point_pos[1],
-                            frame.light.point_pos[2],
-                            frame.light.point_inv_range2,
-                        ],
-                    );
-                }
-                if let Some(u) = gl.get_uniform_location(program, "u_point_color") {
-                    gl.uniform_4_f32_slice(
-                        Some(&u),
-                        &[
-                            frame.light.point_radiance[0],
-                            frame.light.point_radiance[1],
-                            frame.light.point_radiance[2],
-                            if frame.light.point_active { 1.0 } else { 0.0 },
-                        ],
+                        &batch.model.to_cols_array(),
                     );
                 }
                 if let Some(u) = gl.get_uniform_location(program, "u_mat_rmur") {
@@ -1425,14 +1603,14 @@ impl OpenGlScene {
                         ],
                     );
                 }
-                if let Some(u) = gl.get_uniform_location(program, "u_mat_flags") {
+                if let Some(u) = gl.get_uniform_location(program, "u_mat_flags_albedo") {
                     gl.uniform_4_f32_slice(
                         Some(&u),
                         &[
-                            if batch.mr_id.is_some() { 1.0 } else { 0.0 },
-                            if batch.normal_id.is_some() { 1.0 } else { 0.0 },
-                            if batch.ao_id.is_some() { 1.0 } else { 0.0 },
-                            0.0,
+                            flags as f32,
+                            batch.albedo[0],
+                            batch.albedo[1],
+                            batch.albedo[2],
                         ],
                     );
                 }
@@ -1462,23 +1640,41 @@ impl OpenGlScene {
                     gl.uniform_1_i32(Some(&u), 3);
                 }
 
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-                gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
-                    bytemuck::cast_slice(&batch.vertices),
-                    glow::DYNAMIC_DRAW,
-                );
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
-                gl.buffer_data_u8_slice(
-                    glow::ELEMENT_ARRAY_BUFFER,
-                    bytemuck::cast_slice(&batch.indices),
-                    glow::DYNAMIC_DRAW,
-                );
                 let mode = match batch.topology {
                     DrawTopology::Triangles => glow::TRIANGLES,
                     DrawTopology::Lines => glow::LINES,
                 };
-                gl.draw_elements(mode, batch.indices.len() as i32, glow::UNSIGNED_INT, 0);
+
+                if let Some(mid) = batch.mesh_id {
+                    let Some(gpu) = self.gpu_mesh_cache.get(&mid) else {
+                        continue;
+                    };
+                    gl.bind_vertex_array(Some(gpu.vao));
+                    gl.draw_elements(mode, gpu.index_count, glow::UNSIGNED_INT, 0);
+                } else {
+                    if batch.indices.is_empty() || batch.vertices.is_empty() {
+                        continue;
+                    }
+                    gl.bind_vertex_array(Some(self.vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                    gl.buffer_data_u8_slice(
+                        glow::ARRAY_BUFFER,
+                        bytemuck::cast_slice(&batch.vertices),
+                        glow::DYNAMIC_DRAW,
+                    );
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
+                    gl.buffer_data_u8_slice(
+                        glow::ELEMENT_ARRAY_BUFFER,
+                        bytemuck::cast_slice(&batch.indices),
+                        glow::DYNAMIC_DRAW,
+                    );
+                    gl.draw_elements(
+                        mode,
+                        batch.indices.len() as i32,
+                        glow::UNSIGNED_INT,
+                        0,
+                    );
+                }
             }
         }
         if let Err(e) = self.ctx.swap_buffers() {

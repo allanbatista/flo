@@ -8,9 +8,10 @@ layout(location = 2) in vec2 inUV;
 layout(location = 3) in vec4 inColor;
 layout(location = 4) in vec4 inTangent;
 
-// 256-byte push (common max on desktop)
+// 256 bytes (desktop min maxPushConstantsSize is often 256)
 layout(push_constant) uniform PushConstants {
     mat4 view_proj;
+    mat4 model;
     vec4 view_pos_pad;          // xyz camera
     vec4 ambient_exposure;      // rgb ambient radiance, w = exposure
     vec4 dir_dir;               // xyz L (to light), w = 1 if active
@@ -18,7 +19,8 @@ layout(push_constant) uniform PushConstants {
     vec4 point_pos_invr2;       // xyz position, w = 1/range^2
     vec4 point_color;           // rgb * intensity/(4π), w = 1 if active
     vec4 mat_rmur;              // roughness, metallic, unlit, reflectance
-    vec4 mat_flags;             // x=has_mr, y=has_normal, z=has_ao, w=unused
+    // x = flags (bit0 mr, bit1 normal, bit2 ao), yzw = albedo.rgb
+    vec4 mat_flags_albedo;
 } pc;
 
 layout(location = 0) out vec3 vPos;
@@ -36,11 +38,14 @@ layout(location = 11) out vec4 vMatRmur;
 layout(location = 12) out vec4 vMatFlags;
 
 void main() {
-    vPos = inPosition;
-    vN = inNormal;
+    vec4 world = pc.model * vec4(inPosition, 1.0);
+    vPos = world.xyz;
+    mat3 nmat = mat3(pc.model);
+    vN = normalize(nmat * inNormal);
     vUV = inUV;
-    vAlbedo = inColor;
-    vT = inTangent;
+    vAlbedo = vec4(pc.mat_flags_albedo.yzw, 1.0) * inColor;
+    vec3 tw = normalize(nmat * inTangent.xyz);
+    vT = vec4(tw, inTangent.w);
     vViewPos = pc.view_pos_pad.xyz;
     vAmbientExposure = pc.ambient_exposure;
     vDirDir = pc.dir_dir;
@@ -48,6 +53,7 @@ void main() {
     vPointPos = pc.point_pos_invr2;
     vPointColor = pc.point_color;
     vMatRmur = pc.mat_rmur;
-    vMatFlags = pc.mat_flags;
-    gl_Position = pc.view_proj * vec4(inPosition, 1.0);
+    // flags only in .x (yzw were albedo)
+    vMatFlags = vec4(pc.mat_flags_albedo.x, 0.0, 0.0, 0.0);
+    gl_Position = pc.view_proj * world;
 }

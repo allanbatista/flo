@@ -39,19 +39,21 @@ void main() {
     float unlit = vMatRmur.z;
     float reflectance = vMatRmur.w;
 
-    if (vMatFlags.x > 0.5) {
+    // flags packed in vMatFlags.x: bit0=mr, bit1=normal, bit2=ao
+    int flags = int(vMatFlags.x + 0.5);
+    if ((flags & 1) != 0) {
         vec3 mr = texture(mrMap, vUV).rgb;
         perceptualRoughness = clamp(mr.g * vMatRmur.x, 0.089, 1.0);
         metallic = clamp(mr.b * vMatRmur.y, 0.0, 1.0);
     }
 
     float ao = 1.0;
-    if (vMatFlags.z > 0.5) {
+    if ((flags & 4) != 0) {
         ao = texture(aoMap, vUV).r;
     }
 
     vec3 N = normalize(vN);
-    if (vMatFlags.y > 0.5) {
+    if ((flags & 2) != 0) {
         vec3 mapN = texture(normalMap, vUV).xyz * 2.0 - 1.0;
         vec3 T = normalize(vT.xyz);
         T = normalize(T - N * dot(N, T));
