@@ -57,6 +57,9 @@ pub fn load_shader_source(path: &str) -> Result<String, Box<dyn std::error::Erro
 /// Includes shipped inside the crate so host apps need no shader files on disk.
 fn embedded_include(name: &str) -> Option<&'static str> {
     match name {
+        "common/scene_frame.glsl" => {
+            Some(include_str!("../../../shaders/common/scene_frame.glsl"))
+        }
         "common/pbr_lighting.glsl" => {
             Some(include_str!("../../../shaders/common/pbr_lighting.glsl"))
         }

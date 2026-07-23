@@ -1,5 +1,7 @@
 #version 330 core
 
+#define FRAME_UBO_LAYOUT layout(std140)
+#include "common/scene_frame.glsl"
 #include "common/pbr_lighting.glsl"
 #include "common/tonemap.glsl"
 
@@ -7,20 +9,20 @@ uniform sampler2D baseMap;
 uniform sampler2D mrMap;
 uniform sampler2D normalMap;
 uniform sampler2D aoMap;
+uniform sampler2D emissiveMap;
+
+// tex flags bits: 1 = mr, 2 = normal, 4 = ao, 8 = emissive
+// alpha mode: 0 = opaque, 1 = mask (cutoff in u_emissive.w), 2 = blend
+uniform vec4 u_albedo;     // rgba factor
+uniform vec4 u_emissive;   // rgb emissive, w = alpha cutoff
+uniform vec4 u_rmur;       // roughness, metallic, unlit, reflectance
+uniform vec4 u_flags_mode; // x = tex flags, y = alpha mode, z = double_sided
 
 in vec3 vPos;
 in vec3 vN;
 in vec2 vUV;
-in vec4 vAlbedo;
+in vec4 vColor;
 in vec4 vT;
-in vec3 vViewPos;
-in vec4 vAmbientExposure;
-in vec4 vDirDir;
-in vec4 vDirColor;
-in vec4 vPointPos;
-in vec4 vPointColor;
-in vec4 vMatRmur;
-in vec4 vMatFlags;
 
 out vec4 outColor;
 
@@ -31,20 +33,25 @@ vec3 perturb_normal(vec3 N, vec3 T, float signBit, vec3 mapN) {
 }
 
 void main() {
-    vec4 baseSample = texture(baseMap, vUV);
-    vec4 base = baseSample * vAlbedo;
+    vec4 base = texture(baseMap, vUV) * u_albedo * vColor;
 
-    float perceptualRoughness = vMatRmur.x;
-    float metallic = vMatRmur.y;
-    float unlit = vMatRmur.z;
-    float reflectance = vMatRmur.w;
+    int flags = int(u_flags_mode.x + 0.5);
+    int alphaMode = int(u_flags_mode.y + 0.5);
+    if (alphaMode == 1 && base.a < u_emissive.w) {
+        discard;
+    }
+    // Bevy: Opaque/Mask write alpha 1; only Blend keeps base alpha.
+    float outA = (alphaMode == 2) ? base.a : 1.0;
 
-    // flags packed in vMatFlags.x: bit0=mr, bit1=normal, bit2=ao
-    int flags = int(vMatFlags.x + 0.5);
+    float perceptualRoughness = u_rmur.x;
+    float metallic = u_rmur.y;
+    float unlit = u_rmur.z;
+    float reflectance = u_rmur.w;
+
     if ((flags & 1) != 0) {
         vec3 mr = texture(mrMap, vUV).rgb;
-        perceptualRoughness = clamp(mr.g * vMatRmur.x, 0.089, 1.0);
-        metallic = clamp(mr.b * vMatRmur.y, 0.0, 1.0);
+        perceptualRoughness = clamp(mr.g * u_rmur.x, 0.089, 1.0);
+        metallic = clamp(mr.b * u_rmur.y, 0.0, 1.0);
     }
 
     float ao = 1.0;
@@ -53,6 +60,10 @@ void main() {
     }
 
     vec3 N = normalize(vN);
+    // Bevy double-sided: flip the normal on back faces.
+    if (u_flags_mode.z > 0.5 && !gl_FrontFacing) {
+        N = -N;
+    }
     if ((flags & 2) != 0) {
         vec3 mapN = texture(normalMap, vUV).xyz * 2.0 - 1.0;
         vec3 T = normalize(vT.xyz);
@@ -60,31 +71,47 @@ void main() {
         N = perturb_normal(N, T, vT.w, mapN);
     }
 
+    vec3 emissive = u_emissive.rgb;
+    if ((flags & 8) != 0) {
+        emissive *= texture(emissiveMap, vUV).rgb;
+    }
+
     if (unlit > 0.5) {
-        outColor = vec4(tonemap_display(base.rgb), base.a);
+        outColor = vec4(tonemap_display(base.rgb), outA);
         return;
     }
 
-    vec3 V = normalize(vViewPos - vPos);
-    vec3 ambient = vAmbientExposure.rgb;
-    float exposure = vAmbientExposure.w;
+    vec3 V = normalize(frame.view_pos.xyz - vPos);
+    vec3 color = pbr_ambient(base.rgb, frame.ambient_exposure.rgb, ao);
 
-    vec3 color = pbr_ambient(base.rgb, ambient, ao);
-
-    if (vDirDir.w > 0.5) {
-        vec3 L = normalize(vDirDir.xyz);
-        color += pbr_light_direct(N, V, L, base.rgb, metallic, perceptualRoughness, reflectance, vDirColor.rgb);
+    int n = int(frame.view_pos.w + 0.5);
+    for (int i = 0; i < n; ++i) {
+        Light light = frame.lights[i];
+        int t = int(light.dir_type.w + 0.5);
+        vec3 L;
+        vec3 radiance;
+        if (t == 0) {
+            L = normalize(light.dir_type.xyz);
+            radiance = light.color_shadow.rgb;
+        } else {
+            vec3 toLight = light.pos_range.xyz - vPos;
+            float distSq = dot(toLight, toLight);
+            float att = getDistanceAttenuation(distSq, light.pos_range.w);
+            L = toLight * inversesqrt(max(distSq, 1e-6));
+            if (t == 2) {
+                // Filament/Bevy spot cone falloff
+                float cd = dot(-L, light.dir_type.xyz);
+                float satt = clamp((cd - light.cone.x) * light.cone.y, 0.0, 1.0);
+                att *= satt * satt;
+            }
+            radiance = light.color_shadow.rgb * att;
+        }
+        color += pbr_light_direct(
+            N, V, L, base.rgb, metallic, perceptualRoughness, reflectance, radiance);
     }
 
-    if (vPointColor.w > 0.5) {
-        vec3 toLight = vPointPos.xyz - vPos;
-        float distSq = dot(toLight, toLight);
-        float att = getDistanceAttenuation(distSq, vPointPos.w);
-        vec3 L = toLight * inversesqrt(max(distSq, 1e-6));
-        vec3 radiance = vPointColor.rgb * att;
-        color += pbr_light_direct(N, V, L, base.rgb, metallic, perceptualRoughness, reflectance, radiance);
-    }
-
-    color = tonemap_display(color * exposure);
-    outColor = vec4(color, base.a);
+    // Bevy: emissive scaled by output alpha, exposure applied to the total.
+    color += emissive * outA;
+    color = tonemap_display(color * frame.ambient_exposure.w);
+    outColor = vec4(color, outA);
 }

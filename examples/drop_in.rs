@@ -2,15 +2,21 @@
 //! and swaps only the drawing layer for Flo.
 //!
 //! Run: cargo run --example drop_in [FLO_BACKEND=vulkan|opengl]
+//! Reference render with Bevy's own wgpu path: BACKEND=bevy
 
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
 use bevy::render::settings::WgpuSettings;
 use bevy::render::RenderPlugin;
 use flo::FloRenderPlugin;
 
 fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins.set(RenderPlugin {
+    let bevy_native = std::env::var("BACKEND").is_ok_and(|b| b == "bevy");
+    let mut app = App::new();
+    if bevy_native {
+        app.add_plugins(DefaultPlugins);
+    } else {
+        app.add_plugins(DefaultPlugins.set(RenderPlugin {
             render_creation: WgpuSettings {
                 backends: None,
                 ..default()
@@ -18,8 +24,9 @@ fn main() {
             .into(),
             ..default()
         }))
-        .add_plugins(FloRenderPlugin::default())
-        .add_systems(Startup, setup)
+        .add_plugins(FloRenderPlugin::default());
+    }
+    app.add_systems(Startup, setup)
         .add_systems(Update, rotate)
         .run();
 }
@@ -34,6 +41,8 @@ fn setup(
 ) {
     commands.spawn((
         Camera3d::default(),
+        // Flo tonemaps with ACES fitted; align the Bevy reference path.
+        Tonemapping::AcesFitted,
         Transform::from_xyz(0.0, 2.5, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((

@@ -1175,6 +1175,25 @@ pub fn allocate_descriptor_sets(
     Ok(descriptor_sets)
 }
 
+pub fn update_descriptor_sets_uniform_buffer(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    buffer: vk::Buffer,
+    range: u64,
+    binding: u32,
+) {
+    let info = [vk::DescriptorBufferInfo::default()
+        .buffer(buffer)
+        .offset(0)
+        .range(range)];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(binding)
+        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+        .buffer_info(&info);
+    unsafe { device.update_descriptor_sets(&[write], &[]) };
+}
+
 pub fn update_descriptor_sets_texture(
     device: &ash::Device,
     descriptor_set: vk::DescriptorSet,
@@ -1316,6 +1335,8 @@ pub struct PipelineBuilder {
     extent: vk::Extent2D,
     render_pass: vk::RenderPass,
     with_depth_test: bool,
+    with_depth_write: bool,
+    depth_compare: vk::CompareOp,
     cull_mode: vk::CullModeFlags,
     front_face: vk::FrontFace,
     polygon_mode: vk::PolygonMode,
@@ -1355,6 +1376,8 @@ impl PipelineBuilder {
             extent,
             render_pass,
             with_depth_test: false,
+            with_depth_write: true,
+            depth_compare: vk::CompareOp::LESS,
             cull_mode: vk::CullModeFlags::BACK,
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,
             polygon_mode: vk::PolygonMode::FILL,
@@ -1390,6 +1413,18 @@ impl PipelineBuilder {
     
     pub fn with_depth_test(mut self, enable: bool) -> Self {
         self.with_depth_test = enable;
+        self
+    }
+
+    /// Blend pipelines: depth test without write (transparent surfaces).
+    pub fn with_depth_write(mut self, enable: bool) -> Self {
+        self.with_depth_write = enable;
+        self
+    }
+
+    /// Bevy parity: reverse-Z projections need GREATER_OR_EQUAL.
+    pub fn with_depth_compare(mut self, op: vk::CompareOp) -> Self {
+        self.depth_compare = op;
         self
     }
     
@@ -1495,8 +1530,8 @@ impl PipelineBuilder {
             let depth_stencil = if self.with_depth_test {
                 vk::PipelineDepthStencilStateCreateInfo::default()
                     .depth_test_enable(true)
-                    .depth_write_enable(true)
-                    .depth_compare_op(vk::CompareOp::LESS)
+                    .depth_write_enable(self.with_depth_write)
+                    .depth_compare_op(self.depth_compare)
                     .depth_bounds_test_enable(false)
                     .stencil_test_enable(false)
             } else {
