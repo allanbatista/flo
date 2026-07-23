@@ -1,33 +1,29 @@
-use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
+//! Egui overlay on both backends (Vulkan: egui-ash-renderer, OpenGL: egui_glow).
+
 use bevy::math::{Mat4, Vec3};
 use bevy::input::mouse::{MouseButton, MouseMotion, MouseWheel};
 use egui_legacy as egui;
 
+use flo::prelude::*;
 use flo::{
-    setup_bevy_app, 
     vulkan_renderer_unified::VulkanRenderer,
     fps_logger::FpsLogger,
+    BackendKind, resolve_backend,
 };
 
 fn main() {
-    let mut app = setup_bevy_app();
-    
-    app.init_resource::<EguiInputState>()
-        .add_systems(PostStartup, setup_vulkan_renderer)
-        .add_systems(
-            Update,
-            (
-                collect_egui_input,
-                render_frame,
-            ).chain().run_if(resource_exists::<VulkanContext>),
-        )
+    App::new()
+        .add_plugins(FloPlugin::default())
+        .init_resource::<EguiInputState>()
+        .add_systems(PostStartup, setup_renderer)
+        .add_systems(Update, (collect_egui_input, render_frame).chain())
         .run();
 }
 
-#[derive(Resource)]
-struct VulkanContext {
-    renderer: VulkanRenderer,
+struct FloContext {
+    kind: BackendKind,
+    vk: Option<VulkanRenderer>,
+    gl: Option<FloRenderer>,
     fps_logger: FpsLogger,
     demo_text: String,
     slider_value: f32,
@@ -44,62 +40,42 @@ fn collect_egui_input(
     mut egui_input: ResMut<EguiInputState>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mouse_button_input: Res<ButtonInput<MouseButton>>,
-    _mouse_motion_events: MessageReader<MouseMotion>,
     mut mouse_wheel_events: MessageReader<MouseWheel>,
-    keyboard_input: Res<ButtonInput<KeyCode>>,
+    _keyboard_input: Res<ButtonInput<KeyCode>>,
+    _mouse_motion: MessageReader<MouseMotion>,
 ) {
-    // Clear previous frame's events
     egui_input.events.clear();
-    
-    let window = windows.single().expect("Failed to get primary window");
-    
-    // Update cursor position
+    let Ok(window) = windows.single() else {
+        return;
+    };
     if let Some(cursor_pos) = window.cursor_position() {
         let pos = egui::pos2(cursor_pos.x, cursor_pos.y);
         egui_input.cursor_pos = Some(pos);
         egui_input.events.push(egui::Event::PointerMoved(pos));
     }
-    
-    // Handle mouse button events
     if let Some(cursor_pos) = egui_input.cursor_pos {
-        if mouse_button_input.just_pressed(MouseButton::Left) {
-            egui_input.events.push(egui::Event::PointerButton {
-                pos: cursor_pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::default(),
-            });
-        }
-        
-        if mouse_button_input.just_released(MouseButton::Left) {
-            egui_input.events.push(egui::Event::PointerButton {
-                pos: cursor_pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::default(),
-            });
-        }
-        
-        if mouse_button_input.just_pressed(MouseButton::Right) {
-            egui_input.events.push(egui::Event::PointerButton {
-                pos: cursor_pos,
-                button: egui::PointerButton::Secondary,
-                pressed: true,
-                modifiers: egui::Modifiers::default(),
-            });
-        }
-        
-        if mouse_button_input.just_released(MouseButton::Right) {
-            egui_input.events.push(egui::Event::PointerButton {
-                pos: cursor_pos,
-                button: egui::PointerButton::Secondary,
-                pressed: false,
-                modifiers: egui::Modifiers::default(),
-            });
+        for (btn, egui_btn) in [
+            (MouseButton::Left, egui::PointerButton::Primary),
+            (MouseButton::Right, egui::PointerButton::Secondary),
+        ] {
+            if mouse_button_input.just_pressed(btn) {
+                egui_input.events.push(egui::Event::PointerButton {
+                    pos: cursor_pos,
+                    button: egui_btn,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            if mouse_button_input.just_released(btn) {
+                egui_input.events.push(egui::Event::PointerButton {
+                    pos: cursor_pos,
+                    button: egui_btn,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
         }
     }
-    
-    // Handle mouse wheel events
     for event in mouse_wheel_events.read() {
         egui_input.events.push(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -107,210 +83,205 @@ fn collect_egui_input(
             modifiers: egui::Modifiers::default(),
         });
     }
-    
-    // Handle keyboard events
-    for key in keyboard_input.get_just_pressed() {
-        if let Some(egui_key) = bevy_key_to_egui(*key) {
-            egui_input.events.push(egui::Event::Key {
-                key: egui_key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::default(),
-            });
-        }
-    }
-    
-    for key in keyboard_input.get_just_released() {
-        if let Some(egui_key) = bevy_key_to_egui(*key) {
-            egui_input.events.push(egui::Event::Key {
-                key: egui_key,
-                physical_key: None,
-                pressed: false,
-                repeat: false,
-                modifiers: egui::Modifiers::default(),
-            });
-        }
-    }
-    
-    // For text input, we rely on keyboard events combined with modifiers
-    // This is a simplified approach - a full implementation would need proper text input handling
 }
 
-fn bevy_key_to_egui(key: KeyCode) -> Option<egui::Key> {
-    match key {
-        KeyCode::ArrowLeft => Some(egui::Key::ArrowLeft),
-        KeyCode::ArrowRight => Some(egui::Key::ArrowRight),
-        KeyCode::ArrowUp => Some(egui::Key::ArrowUp),
-        KeyCode::ArrowDown => Some(egui::Key::ArrowDown),
-        KeyCode::Escape => Some(egui::Key::Escape),
-        KeyCode::Tab => Some(egui::Key::Tab),
-        KeyCode::Backspace => Some(egui::Key::Backspace),
-        KeyCode::Enter => Some(egui::Key::Enter),
-        KeyCode::Space => Some(egui::Key::Space),
-        KeyCode::Insert => Some(egui::Key::Insert),
-        KeyCode::Delete => Some(egui::Key::Delete),
-        KeyCode::Home => Some(egui::Key::Home),
-        KeyCode::End => Some(egui::Key::End),
-        KeyCode::PageUp => Some(egui::Key::PageUp),
-        KeyCode::PageDown => Some(egui::Key::PageDown),
-        KeyCode::KeyA => Some(egui::Key::A),
-        KeyCode::KeyC => Some(egui::Key::C),
-        KeyCode::KeyV => Some(egui::Key::V),
-        KeyCode::KeyX => Some(egui::Key::X),
-        KeyCode::KeyZ => Some(egui::Key::Z),
-        _ => None,
-    }
+fn setup_renderer(world: &mut World) {
+    let backend = world.resource::<FloConfig>().backend;
+    let kind = resolve_backend(backend).expect("backend");
+    let (handle, width, height) = {
+        let mut q =
+            world.query_filtered::<(&RawHandleWrapperHolder, &Window), With<PrimaryWindow>>();
+        let (h, w) = q.single(world).expect("window");
+        (
+            h.clone(),
+            w.physical_width().max(1),
+            w.physical_height().max(1),
+        )
+    };
+
+    let ctx = match kind {
+        BackendKind::Vulkan => {
+            let mut renderer = VulkanRenderer::new_simple(
+                &handle,
+                "shaders/triangle.vert.spv",
+                "shaders/triangle.frag.spv",
+                3,
+            )
+            .expect("vk triangle");
+            let rp = renderer.get_render_pass();
+            renderer.initialize_egui(rp).expect("egui init");
+            FloContext {
+                kind,
+                vk: Some(renderer),
+                gl: None,
+                fps_logger: FpsLogger::new(),
+                demo_text: "Hello from egui!".into(),
+                slider_value: 0.5,
+                checkbox_value: true,
+            }
+        }
+        BackendKind::OpenGl => {
+            let mut renderer = FloRenderer::new_simple_with_size(
+                BackendPreference::OpenGl,
+                &handle,
+                "shaders/triangle.vert.spv",
+                "shaders/triangle.frag.spv",
+                3,
+                width,
+                height,
+            )
+            .expect("gl triangle");
+            renderer
+                .initialize_egui_gl()
+                .expect("egui_glow init");
+            FloContext {
+                kind,
+                vk: None,
+                gl: Some(renderer),
+                fps_logger: FpsLogger::new(),
+                demo_text: "Hello from egui (OpenGL)!".into(),
+                slider_value: 0.5,
+                checkbox_value: true,
+            }
+        }
+    };
+    world.insert_non_send(ctx);
 }
 
-fn setup_vulkan_renderer(
-    mut commands: Commands,
-    windows: Query<(Entity, &RawHandleWrapperHolder, &Window), With<PrimaryWindow>>,
-) {
-    let (_entity, handle_wrapper, window) = windows.single().expect("Failed to get primary window");
-    
-    println!("Window size: {:?}x{:?}", window.width(), window.height());
-    println!("Initializing egui example...");
-    
-    // Create a simple triangle renderer
-    let mut renderer = VulkanRenderer::new_simple(
-        handle_wrapper,
-        "shaders/triangle.vert.spv",
-        "shaders/triangle.frag.spv",
-        3,
-    ).expect("Failed to create Vulkan renderer");
-    
-    // Initialize egui integration
-    let render_pass = renderer.get_render_pass();
-    renderer.initialize_egui(render_pass)
-        .expect("Failed to initialize egui");
-    
-    commands.insert_resource(VulkanContext { 
-        renderer,
-        fps_logger: FpsLogger::new(),
-        demo_text: String::from("Hello from egui!"),
-        slider_value: 0.5,
-        checkbox_value: true,
-    });
+fn run_ui(
+    ctx: &egui::Context,
+    raw_input: egui::RawInput,
+    demo_text: &mut String,
+    slider_value: &mut f32,
+    checkbox_value: &mut bool,
+    frame_time_ms: f32,
+    backend_label: &str,
+) -> egui::FullOutput {
+    ctx.begin_pass(raw_input);
+    egui::Window::new("Egui Demo")
+        .default_pos(egui::pos2(50.0, 50.0))
+        .show(ctx, |ui| {
+            ui.heading(format!("{backend_label} + Egui"));
+            ui.separator();
+            ui.label("Immediate-mode UI over Flo renderer");
+            ui.horizontal(|ui| {
+                ui.label("Text:");
+                ui.text_edit_singleline(demo_text);
+            });
+            ui.add(egui::Slider::new(slider_value, 0.0..=1.0).text("Slider"));
+            ui.checkbox(checkbox_value, "Checkbox");
+            if ui.button("Click me!").clicked() {
+                *demo_text = "Button was clicked!".into();
+            }
+            ui.separator();
+            ui.label(format!("Frame: {frame_time_ms:.2}ms"));
+        });
+    egui::Window::new("Settings")
+        .default_pos(egui::pos2(300.0, 50.0))
+        .show(ctx, |ui| {
+            ui.heading("Settings");
+            if ui.button("Reset").clicked() {
+                *slider_value = 0.5;
+                *checkbox_value = true;
+                *demo_text = format!("Hello from egui ({backend_label})!");
+            }
+        });
+    ctx.end_pass()
 }
 
 fn render_frame(
-    mut vulkan: ResMut<VulkanContext>,
+    mut flo: NonSendMut<FloContext>,
     time: Res<Time>,
     windows: Query<&Window, With<PrimaryWindow>>,
     egui_input: Res<EguiInputState>,
 ) {
-    vulkan.fps_logger.update(&time);
-    
-    let window = windows.single().expect("Failed to get primary window");
+    flo.fps_logger.update(&time);
+    let Ok(window) = windows.single() else {
+        return;
+    };
     let width = window.width();
     let height = window.height();
-    
-    // Extract values we need for UI before borrowing egui context
-    let mut demo_text = vulkan.demo_text.clone();
-    let mut slider_value = vulkan.slider_value;
-    let mut checkbox_value = vulkan.checkbox_value;
     let frame_time_ms = time.delta_secs() * 1000.0;
-    
-    // Get the egui context and run UI code
-    let egui_output = if let Some(ctx) = vulkan.renderer.get_egui_context() {
-        // Create raw input for egui with collected events
-        let mut raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(width, height),
-            )),
-            time: Some(time.elapsed_secs_f64()),
-            predicted_dt: time.delta_secs(),
-            ..Default::default()
-        };
-        
-        // Add collected input events
-        raw_input.events = egui_input.events.clone();
-        
-        // Begin egui frame
-        ctx.begin_pass(raw_input);
-        
-        // Draw UI
-        egui::Window::new("Egui Demo")
-            .default_pos(egui::pos2(50.0, 50.0))
-            .show(ctx, |ui| {
-                ui.heading("Vulkan + Egui Integration");
-                
-                ui.separator();
-                
-                ui.label("This is a demo of egui running on Vulkan!");
-                
-                ui.horizontal(|ui| {
-                    ui.label("Text input:");
-                    ui.text_edit_singleline(&mut demo_text);
-                });
-                
-                ui.add(egui::Slider::new(&mut slider_value, 0.0..=1.0)
-                    .text("Slider"));
-                
-                ui.checkbox(&mut checkbox_value, "Checkbox");
-                
-                if ui.button("Click me!").clicked() {
-                    println!("Button clicked!");
-                    demo_text = String::from("Button was clicked!");
+
+    let mut demo_text = flo.demo_text.clone();
+    let mut slider_value = flo.slider_value;
+    let mut checkbox_value = flo.checkbox_value;
+
+    match flo.kind {
+        BackendKind::OpenGl => {
+            let output = {
+                let Some(ref mut renderer) = flo.gl else {
+                    return;
+                };
+                let Some(ctx) = renderer.get_egui_context_gl() else {
+                    renderer.render_frame();
+                    return;
+                };
+                let mut raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    time: Some(time.elapsed_secs_f64()),
+                    predicted_dt: time.delta_secs(),
+                    ..Default::default()
+                };
+                raw_input.events = egui_input.events.clone();
+                Some(run_ui(
+                    ctx,
+                    raw_input,
+                    &mut demo_text,
+                    &mut slider_value,
+                    &mut checkbox_value,
+                    frame_time_ms,
+                    "OpenGL",
+                ))
+            };
+            flo.demo_text = demo_text;
+            flo.slider_value = slider_value;
+            flo.checkbox_value = checkbox_value;
+            if let Some(ref mut renderer) = flo.gl {
+                renderer.render_frame_with_egui_gl(output);
+            }
+        }
+        BackendKind::Vulkan => {
+            let egui_output = {
+                let Some(ref mut renderer) = flo.vk else {
+                    return;
+                };
+                if let Some(ctx) = renderer.get_egui_context() {
+                    let mut raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        time: Some(time.elapsed_secs_f64()),
+                        predicted_dt: time.delta_secs(),
+                        ..Default::default()
+                    };
+                    raw_input.events = egui_input.events.clone();
+                    Some(run_ui(
+                        ctx,
+                        raw_input,
+                        &mut demo_text,
+                        &mut slider_value,
+                        &mut checkbox_value,
+                        frame_time_ms,
+                        "Vulkan",
+                    ))
+                } else {
+                    None
                 }
-                
-                ui.separator();
-                
-                // Show FPS info
-                let fps_text = format!("Frame time: {:.2}ms", frame_time_ms);
-                ui.label(fps_text);
-            });
-        
-        // Show another window with different content
-        egui::Window::new("Settings")
-            .default_pos(egui::pos2(300.0, 50.0))
-            .show(ctx, |ui| {
-                ui.heading("Settings Panel");
-                
-                ui.collapsing("Advanced", |ui| {
-                    ui.label("Advanced settings go here");
-                    ui.label(format!("Slider value: {:.2}", slider_value));
-                    ui.label(format!("Checkbox: {}", checkbox_value));
-                });
-                
-                ui.separator();
-                
-                if ui.button("Reset").clicked() {
-                    slider_value = 0.5;
-                    checkbox_value = true;
-                    demo_text = String::from("Hello from egui!");
-                }
-            });
-        
-        // End egui frame
-        let output = ctx.end_pass();
-        
-        // Save modified values back to resource
-        vulkan.demo_text = demo_text;
-        vulkan.slider_value = slider_value;
-        vulkan.checkbox_value = checkbox_value;
-        
-        Some(output)
-    } else {
-        None
-    };
-    
-    // Setup view and projection matrices
-    let aspect_ratio = width / height;
-    let view = Mat4::look_at_rh(
-        Vec3::new(0.0, 0.0, 3.0),
-        Vec3::ZERO,
-        Vec3::Y,
-    );
-    let proj = Mat4::perspective_rh(
-        45.0_f32.to_radians(),
-        aspect_ratio,
-        0.1,
-        100.0,
-    );
-    
-    // Render frame with egui output
-    vulkan.renderer.render_frame_with_egui(view, proj, egui_output);
+            };
+            flo.demo_text = demo_text;
+            flo.slider_value = slider_value;
+            flo.checkbox_value = checkbox_value;
+
+            let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y);
+            let proj = Mat4::perspective_rh(45.0_f32.to_radians(), width / height.max(0.001), 0.1, 100.0);
+            if let Some(ref mut renderer) = flo.vk {
+                renderer.render_frame_with_egui(view, proj, egui_output);
+            }
+        }
+    }
 }

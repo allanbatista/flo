@@ -58,6 +58,9 @@ pub mod constants {
 pub mod fps_logger {
     pub use crate::util::fps_logger::*;
 }
+pub mod screenshot {
+    pub use crate::util::screenshot::*;
+}
 pub mod camera_controller {
     pub use crate::util::camera_controller::*;
 }

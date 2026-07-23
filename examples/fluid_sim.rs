@@ -3,11 +3,12 @@ use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
 use bevy::input::mouse::MouseButton;
 use std::sync::{Arc, Mutex};
 
+use flo::prelude::*;
 use flo::{
-    setup_bevy_app,
     vulkan_renderer_unified::{VulkanRenderer, PushConstants},
     mesh::{MeshData, Vertex},
     fps_logger::FpsLogger,
+    BackendKind,
 };
 
 const WATER_GRID_LEN: usize = 64;
@@ -17,24 +18,21 @@ const GRAVITY: f32 = 10.;
 const FRICTION: f32 = 0.6;
 
 fn main() {
-    let mut app = setup_bevy_app();
-    
-    app.insert_resource(WaterSimData::default())
-        .add_systems(PostStartup, setup_vulkan_renderer)
-        .add_systems(
-            Update,
-            (
-                water_sim,
-                handle_mouse_clicks,
-                render_frame,
-            ).run_if(resource_exists::<VulkanContext>),
-        )
+    App::new()
+        .add_plugins(FloPlugin::default())
+        .insert_resource(WaterSimData::default())
+        .add_systems(PostStartup, setup_renderer)
+        .add_systems(Update, (water_sim, handle_mouse_clicks, render_frame))
         .run();
 }
 
-#[derive(Resource)]
-struct VulkanContext {
-    renderer: Arc<Mutex<Option<VulkanRenderer>>>,
+/// Vulkan keeps the original multi-pipeline path; OpenGL uses Flo multi-mesh.
+struct FloContext {
+    kind: BackendKind,
+    /// OpenGL multi-mesh path
+    gl: Option<FloRenderer>,
+    /// Vulkan path
+    vk: Arc<Mutex<Option<VulkanRenderer>>>,
     water_mesh_index: Option<usize>,
 }
 
@@ -71,111 +69,116 @@ impl Default for WaterSimData {
     }
 }
 
-fn setup_vulkan_renderer(
-    mut commands: Commands,
-    windows: Query<(Entity, &RawHandleWrapperHolder, &Window), With<PrimaryWindow>>,
-    mut water_data: ResMut<WaterSimData>,
-) {
-    let (_entity, handle_wrapper, window) = windows.single().expect("Failed to get primary window");
-    
-    // Compute initial screen positions for the water grid
-    compute_grid_screen_positions(&mut water_data, window.width(), window.height());
-    
-    // Create a basic mesh for initializing the renderer (won't be rendered)
+fn setup_renderer(world: &mut World) {
+    let backend = world.resource::<FloConfig>().backend;
+    let kind = flo::resolve_backend(backend).expect("resolve backend");
+
+    let (handle, width, height, win_w, win_h) = {
+        let mut q =
+            world.query_filtered::<(&RawHandleWrapperHolder, &Window), With<PrimaryWindow>>();
+        let (h, w) = q.single(world).expect("primary window");
+        (
+            h.clone(),
+            w.physical_width().max(1),
+            w.physical_height().max(1),
+            w.width(),
+            w.height(),
+        )
+    };
+
+    {
+        let mut water_data = world.resource_mut::<WaterSimData>();
+        compute_grid_screen_positions(&mut water_data, win_w, win_h);
+    }
+
     let basic_mesh = MeshData {
         vertices: vec![
-            Vertex { position: [0.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0] },
-            Vertex { position: [1.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [1.0, 0.0], color: [1.0, 1.0, 1.0, 1.0] },
-            Vertex { position: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], uv: [0.0, 1.0], color: [1.0, 1.0, 1.0, 1.0] },
+            Vertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            Vertex {
+                position: [1.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [1.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            Vertex {
+                position: [0.0, 0.0, 1.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0, 1.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
         ],
         indices: vec![0, 1, 2],
     };
-    
-    let vulkan_renderer = Arc::new(Mutex::new(None));
-    let vulkan_renderer_clone = vulkan_renderer.clone();
-    
-    // Create the renderer with a basic mesh
-    match VulkanRenderer::new_from_mesh_data(
-        handle_wrapper,
-        "shaders/mesh.vert.spv",
-        "shaders/mesh.frag.spv",
-        &basic_mesh,
-        1,
-    ) {
-        Ok(mut renderer) => {
-            // Add sky pipeline (rendered first for background)
-            if let Err(e) = renderer.add_fluid_pipeline("sky", "shaders/sky.vert.spv", "shaders/sky.frag.spv") {
-                eprintln!("Failed to add sky pipeline: {}", e);
-                return;
+
+    let water_mesh_data = create_water_mesh();
+    let wall_mesh_data = create_wall_mesh();
+
+    match kind {
+        BackendKind::OpenGl => {
+            let mut renderer = FloRenderer::new_multi_base(
+                BackendPreference::OpenGl,
+                &handle,
+                &basic_mesh,
+                width,
+                height,
+            )
+            .expect("gl multi base");
+            // drop placeholder mesh at 0 by overwriting pipelines on added meshes
+            let water_index = renderer.add_mesh(&water_mesh_data).expect("water mesh");
+            renderer.update_mesh_transforms(water_index, vec![Mat4::IDENTITY]);
+            renderer.set_mesh_pipeline(water_index, "water");
+            let wall_index = renderer.add_mesh(&wall_mesh_data).expect("wall mesh");
+            renderer.update_mesh_transforms(wall_index, vec![Mat4::IDENTITY]);
+            renderer.set_mesh_pipeline(wall_index, "wall");
+            // load wall texture if present
+            if let Ok(img) = image::open("assets/Stone Wall/Stone_Wall_basecolor.jpg") {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let tex = flo::texture::TextureData::new(rgba.into_raw(), w, h);
+                let _ = renderer.as_opengl_mut().unwrap().set_mesh_texture(wall_index, &tex);
             }
-            
-            // Add fluid rendering pipelines
-            if let Err(e) = renderer.add_fluid_pipeline("water", "shaders/water.vert.spv", "shaders/water.frag.spv") {
-                eprintln!("Failed to add water pipeline: {}", e);
-                return;
-            }
-            
-            // Try to add wall pipeline with actual stone wall textures
-            match renderer.add_wall_pipeline_with_textures() {
-                Ok(_) => {
-                    println!("Successfully loaded wall pipeline with stone textures");
-                }
-                Err(e) => {
-                    eprintln!("Failed to load textured wall pipeline: {}", e);
-                    return;
-                }
-            }
-            
-            // Create and add water mesh
-            let water_mesh_data = create_water_mesh();
-            let water_mesh_index;
-            
-            println!("Water mesh has {} vertices and {} indices", water_mesh_data.vertices.len(), water_mesh_data.indices.len());
-            match renderer.add_mesh(&water_mesh_data) {
-                Ok(water_index) => {
-                    // Set transform for the mesh so it gets rendered
-                    renderer.update_mesh_transforms(water_index, vec![bevy::math::Mat4::IDENTITY]);
-                    // Set the mesh to use the water pipeline
-                    renderer.set_mesh_pipeline(water_index, "water");
-                    water_mesh_index = Some(water_index);
-                    println!("Added water mesh at index {} with water pipeline", water_index);
-                }
-                Err(e) => {
-                    eprintln!("Failed to add water mesh: {}", e);
-                    return;
-                }
-            }
-            
-            // Create and add wall mesh
-            let wall_mesh_data = create_wall_mesh();
-            
-            println!("Wall mesh has {} vertices and {} indices", wall_mesh_data.vertices.len(), wall_mesh_data.indices.len());
-            match renderer.add_mesh(&wall_mesh_data) {
-                Ok(wall_index) => {
-                    // Set transform for the mesh so it gets rendered
-                    renderer.update_mesh_transforms(wall_index, vec![bevy::math::Mat4::IDENTITY]);
-                    // Set the mesh to use the wall pipeline
-                    renderer.set_mesh_pipeline(wall_index, "wall");
-                    println!("Added wall mesh at index {} with wall pipeline", wall_index);
-                }
-                Err(e) => {
-                    eprintln!("Failed to add wall mesh: {}", e);
-                    return;
-                }
-            }
-            
-            // Store the renderer and mesh indices
-            *vulkan_renderer_clone.lock().unwrap() = Some(renderer);
-            
-            commands.insert_resource(VulkanContext { 
-                renderer: vulkan_renderer,
-                water_mesh_index,
+            world.insert_non_send(FloContext {
+                kind,
+                gl: Some(renderer),
+                vk: Arc::new(Mutex::new(None)),
+                water_mesh_index: Some(water_index),
             });
-            
-            println!("Vulkan renderer created with fluid simulation pipelines");
+            println!("OpenGL fluid multi-mesh ready");
         }
-        Err(e) => {
-            eprintln!("Failed to create Vulkan renderer: {}", e);
+        BackendKind::Vulkan => {
+            let mut renderer = VulkanRenderer::new_from_mesh_data(
+                &handle,
+                "shaders/mesh.vert.spv",
+                "shaders/mesh.frag.spv",
+                &basic_mesh,
+                1,
+            )
+            .expect("vk fluid base");
+            renderer
+                .add_fluid_pipeline("sky", "shaders/sky.vert.spv", "shaders/sky.frag.spv")
+                .ok();
+            renderer
+                .add_fluid_pipeline("water", "shaders/water.vert.spv", "shaders/water.frag.spv")
+                .ok();
+            let _ = renderer.add_wall_pipeline_with_textures();
+            let water_index = renderer.add_mesh(&water_mesh_data).expect("water");
+            renderer.update_mesh_transforms(water_index, vec![Mat4::IDENTITY]);
+            renderer.set_mesh_pipeline(water_index, "water");
+            let wall_index = renderer.add_mesh(&wall_mesh_data).expect("wall");
+            renderer.update_mesh_transforms(wall_index, vec![Mat4::IDENTITY]);
+            renderer.set_mesh_pipeline(wall_index, "wall");
+            world.insert_non_send(FloContext {
+                kind,
+                gl: None,
+                vk: Arc::new(Mutex::new(Some(renderer))),
+                water_mesh_index: Some(water_index),
+            });
+            println!("Vulkan fluid pipelines ready");
         }
     }
 }
@@ -450,87 +453,95 @@ fn handle_mouse_clicks(
 }
 
 fn render_frame(
-    vulkan: Res<VulkanContext>,
+    mut flo: NonSendMut<FloContext>,
     water_data: Res<WaterSimData>,
     mut fps_logger: Local<FpsLogger>,
     time: Res<Time>,
-    _windows: Query<&Window>,
+    windows: Query<&Window>,
 ) {
     fps_logger.update(&time);
-    
-    // Update water mesh with current heights
-    if let Ok(mut renderer_guard) = vulkan.renderer.lock() {
-        if let Some(ref mut renderer) = *renderer_guard {
-            if let Some(water_index) = vulkan.water_mesh_index {
-                update_water_mesh_heights(renderer, water_index, &water_data.height);
+    let water_index = flo.water_mesh_index;
+
+    match flo.kind {
+        BackendKind::OpenGl => {
+            if let Some(ref mut renderer) = flo.gl {
+                if let Some(idx) = water_index {
+                    let verts = build_water_vertices(&water_data.height);
+                    renderer.update_mesh_vertices_full(idx, &verts);
+                }
+                renderer.render_frame_fluid();
             }
-            
-            // Get window resolution
-            let resolution = if let Ok(window) = _windows.single() {
-                [window.width(), window.height()]
-            } else {
-                [800.0, 600.0]
-            };
-            
-            // Create push constants with camera position matching the original hardcoded values
-            let camera_pos = [0.0, 6.0, 8.0];
-            let push_constants = PushConstants {
-                time: time.elapsed_secs(),
-                camera_position_x: camera_pos[0],
-                camera_position_y: camera_pos[1], 
-                camera_position_z: camera_pos[2],
-                resolution,
-                water_level: 0.0,
-                grid_scale: WATER_SIZE / WATER_GRID_LEN as f32,
-            };
-            
-            // Use the fluid rendering method
-            let view = bevy::math::Mat4::IDENTITY;
-            let proj = bevy::math::Mat4::IDENTITY;
-            renderer.render_frame_fluid(view, proj, &push_constants);
+        }
+        BackendKind::Vulkan => {
+            if let Ok(mut guard) = flo.vk.lock() {
+                if let Some(ref mut renderer) = *guard {
+                    if let Some(idx) = water_index {
+                        let verts = build_water_vertices(&water_data.height);
+                        renderer.update_mesh_vertices_full(idx, &verts);
+                    }
+                    let resolution = windows
+                        .single()
+                        .map(|w| [w.width(), w.height()])
+                        .unwrap_or([800.0, 600.0]);
+                    let push_constants = PushConstants {
+                        time: time.elapsed_secs(),
+                        camera_position_x: 0.0,
+                        camera_position_y: 6.0,
+                        camera_position_z: 8.0,
+                        resolution,
+                        water_level: 0.0,
+                        grid_scale: WATER_SIZE / WATER_GRID_LEN as f32,
+                    };
+                    renderer.render_frame_fluid(Mat4::IDENTITY, Mat4::IDENTITY, &push_constants);
+                }
+            }
         }
     }
 }
 
-fn update_water_mesh_heights(renderer: &mut VulkanRenderer, mesh_index: usize, heights: &[[f32; WATER_GRID_LEN]; WATER_GRID_LEN]) {
+fn build_water_vertices(heights: &[[f32; WATER_GRID_LEN]; WATER_GRID_LEN]) -> Vec<Vertex> {
     let vertices_per_side = WATER_GRID_LEN + 1;
     let grid_scale = WATER_SIZE / WATER_GRID_LEN as f32;
     let mut new_vertices = Vec::new();
-    
-    // Generate vertices with updated heights
     for y_idx in 0..vertices_per_side {
         for x_idx in 0..vertices_per_side {
             let x = -WATER_HALF_SIZE + (x_idx as f32 / WATER_GRID_LEN as f32) * WATER_SIZE;
             let z = -WATER_HALF_SIZE + (y_idx as f32 / WATER_GRID_LEN as f32) * WATER_SIZE;
-            
-            // Get the height for this vertex
             let grid_x = x_idx.min(WATER_GRID_LEN - 1);
             let grid_y = y_idx.min(WATER_GRID_LEN - 1);
             let height = heights[grid_x][grid_y];
-            
-            // Calculate normal based on neighboring heights
             let mut dx = 0.0;
             let mut dy = 0.0;
-            
             if x_idx > 0 && x_idx < vertices_per_side - 1 {
-                let h_left = if x_idx > 0 && grid_x > 0 { heights[grid_x - 1][grid_y] } else { heights[grid_x][grid_y] };
-                let h_right = if x_idx < WATER_GRID_LEN - 1 { heights[grid_x + 1][grid_y] } else { heights[grid_x][grid_y] };
+                let h_left = if grid_x > 0 {
+                    heights[grid_x - 1][grid_y]
+                } else {
+                    heights[grid_x][grid_y]
+                };
+                let h_right = if grid_x < WATER_GRID_LEN - 1 {
+                    heights[grid_x + 1][grid_y]
+                } else {
+                    heights[grid_x][grid_y]
+                };
                 dx = (h_right - h_left) / (2.0 * grid_scale);
             }
-            
             if y_idx > 0 && y_idx < vertices_per_side - 1 {
-                let h_up = if y_idx > 0 && grid_y > 0 { heights[grid_x][grid_y - 1] } else { heights[grid_x][grid_y] };
-                let h_down = if y_idx < WATER_GRID_LEN - 1 { heights[grid_x][grid_y + 1] } else { heights[grid_x][grid_y] };
+                let h_up = if grid_y > 0 {
+                    heights[grid_x][grid_y - 1]
+                } else {
+                    heights[grid_x][grid_y]
+                };
+                let h_down = if grid_y < WATER_GRID_LEN - 1 {
+                    heights[grid_x][grid_y + 1]
+                } else {
+                    heights[grid_x][grid_y]
+                };
                 dy = (h_down - h_up) / (2.0 * grid_scale);
             }
-            
-            // Normal = (-dx, 1, -dy) normalized
             let normal_len = (dx * dx + 1.0 + dy * dy).sqrt();
             let normal = [-dx / normal_len, 1.0 / normal_len, -dy / normal_len];
-            
             let u = x_idx as f32 / WATER_GRID_LEN as f32;
             let v = y_idx as f32 / WATER_GRID_LEN as f32;
-            
             new_vertices.push(Vertex {
                 position: [x, height - 1.0, z],
                 normal,
@@ -539,9 +550,7 @@ fn update_water_mesh_heights(renderer: &mut VulkanRenderer, mesh_index: usize, h
             });
         }
     }
-    
-    // Update the mesh vertices in the renderer
-    renderer.update_mesh_vertices_full(mesh_index, &new_vertices);
+    new_vertices
 }
 
 fn create_water_mesh() -> MeshData {

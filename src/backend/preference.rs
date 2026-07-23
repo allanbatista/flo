@@ -110,17 +110,61 @@ mod tests {
     fn parse_preference() {
         assert_eq!("auto".parse::<BackendPreference>().unwrap(), BackendPreference::Auto);
         assert_eq!("vulkan".parse::<BackendPreference>().unwrap(), BackendPreference::Vulkan);
+        assert_eq!("vk".parse::<BackendPreference>().unwrap(), BackendPreference::Vulkan);
         assert_eq!("gl".parse::<BackendPreference>().unwrap(), BackendPreference::OpenGl);
+        assert_eq!("opengl".parse::<BackendPreference>().unwrap(), BackendPreference::OpenGl);
+        assert_eq!("glow".parse::<BackendPreference>().unwrap(), BackendPreference::OpenGl);
         assert!("metal".parse::<BackendPreference>().is_err());
     }
 
     #[test]
     fn resolve_explicit_compiled_backends() {
-        // default features in this crate include vulkan
         let kind = resolve_backend(BackendPreference::Vulkan);
         #[cfg(feature = "vulkan")]
         assert_eq!(kind.unwrap(), BackendKind::Vulkan);
         #[cfg(not(feature = "vulkan"))]
         assert!(kind.is_err());
+
+        let kind_gl = resolve_backend(BackendPreference::OpenGl);
+        #[cfg(feature = "opengl")]
+        assert_eq!(kind_gl.unwrap(), BackendKind::OpenGl);
+        #[cfg(not(feature = "opengl"))]
+        assert!(kind_gl.is_err());
+    }
+
+    #[test]
+    fn resolve_auto_prefers_vulkan_when_compiled() {
+        // Clear env so Auto is pure feature resolution.
+        // SAFETY: tests run single-threaded for this env mutation; restore after.
+        let prev = std::env::var("FLO_BACKEND").ok();
+        std::env::remove_var("FLO_BACKEND");
+        let kind = resolve_backend(BackendPreference::Auto).expect("auto must resolve");
+        #[cfg(feature = "vulkan")]
+        assert_eq!(kind, BackendKind::Vulkan);
+        #[cfg(all(not(feature = "vulkan"), feature = "opengl"))]
+        assert_eq!(kind, BackendKind::OpenGl);
+        match prev {
+            Some(v) => std::env::set_var("FLO_BACKEND", v),
+            None => std::env::remove_var("FLO_BACKEND"),
+        }
+    }
+
+    #[test]
+    fn env_override_changes_preference() {
+        let prev = std::env::var("FLO_BACKEND").ok();
+        std::env::set_var("FLO_BACKEND", "opengl");
+        assert_eq!(
+            preference_from_env(BackendPreference::Vulkan),
+            BackendPreference::OpenGl
+        );
+        std::env::set_var("FLO_BACKEND", "vulkan");
+        assert_eq!(
+            preference_from_env(BackendPreference::OpenGl),
+            BackendPreference::Vulkan
+        );
+        match prev {
+            Some(v) => std::env::set_var("FLO_BACKEND", v),
+            None => std::env::remove_var("FLO_BACKEND"),
+        }
     }
 }

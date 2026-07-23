@@ -13,8 +13,7 @@ exclude = [".features/", "memory/", ".serena/"]
 [features]
 default = ["vulkan", "opengl"]
 vulkan = ["dep:ash", "dep:ash-window", "dep:egui-ash-renderer"]
-opengl = ["dep:glow"]
-# egui_glow / glutin arrive with OpenGL phase 2+
+opengl = ["dep:glow", "dep:glutin", "dep:egui_glow"]
 
 [[example]]
 name = "triangle"
@@ -33,6 +32,10 @@ name = "grapes"
 path = "examples/grapes.rs"
 
 [[example]]
+name = "aula_bevy"
+path = "examples/aula_bevy.rs"
+
+[[example]]
 name = "grapes_bevy"
 path = "examples/grapes_bevy.rs"
 
@@ -43,6 +46,10 @@ path = "examples/grapes_1000.rs"
 [[example]]
 name = "grapes_1000_bevy"
 path = "examples/grapes_1000_bevy.rs"
+
+[[example]]
+name = "fluid_sim"
+path = "examples/fluid_sim.rs"
 
 [[example]]
 name = "fluid_sim_bevy"
@@ -120,3 +127,5 @@ egui_legacy = { package = "egui", version = "0.32" }
 egui-ash-renderer = { version = "0.9", optional = true }
 bevy_egui = "0.41"
 glow = { version = "0.16", optional = true }
+glutin = { version = "0.32", optional = true }
+egui_glow = { version = "0.32", optional = true, default-features = false }

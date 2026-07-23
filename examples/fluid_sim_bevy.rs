@@ -5,6 +5,7 @@ use bevy::shader::ShaderRef;
 use bevy::asset::{Asset, RenderAssetUsages};
 use bevy::pbr::{MaterialPlugin, Material, wireframe::WireframePlugin};
 use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 use bevy::window::{Window, WindowPlugin, PresentMode};
 
 const WATER_GRID_LEN: usize = 64;
@@ -24,7 +25,7 @@ fn main() {
         .add_plugins(MaterialPlugin::<WaterMaterial>::default())
         .add_plugins(MaterialPlugin::<SkyMaterial>::default())
         .add_systems(Startup, setup)
-        .add_systems(Update, (water_sim, animate_water_mesh, update_water_material, update_sky_material, handle_mouse_clicks, log_fps))
+        .add_systems(Update, (water_sim, animate_water_mesh, update_water_material, update_sky_material, handle_mouse_clicks, log_fps, auto_screenshot))
         .run();
 }
 

@@ -1,8 +1,14 @@
 use bevy::prelude::*;
 use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 use bevy::asset::AssetPlugin;
 use bevy::render::RenderPlugin;
 use bevy::pbr::PbrPlugin;
+use bevy::mesh::MeshPlugin;
+use bevy::light::LightPlugin;
+use bevy::gizmos::GizmoPlugin;
+use bevy::camera::CameraPlugin;
+use bevy::gltf::GltfPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
 use bevy::winit::WinitPlugin;
 use bevy::image::ImagePlugin;
@@ -28,14 +34,16 @@ fn main() {
             InputPlugin::default(),
             WinitPlugin::default(),
             TransformPlugin,
+            CameraPlugin,
+            LightPlugin,
             RenderPlugin::default(),
             ImagePlugin::default(),
             CorePipelinePlugin::default(),
             ScenePlugin,
-            PbrPlugin::default(),
+            (MeshPlugin, GltfPlugin::default(), PbrPlugin::default(), GizmoPlugin),
         ))
         .add_systems(Startup, setup)
-        .add_systems(Update, (rotate_cube, log_fps))
+        .add_systems(Update, (rotate_cube, log_fps, auto_screenshot))
         .run();
 }
 

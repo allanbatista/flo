@@ -2,9 +2,8 @@ use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
 use std::collections::HashMap;
 
+use flo::prelude::*;
 use flo::{
-    setup_bevy_app,
-    vulkan_renderer_unified::VulkanRenderer,
     mesh_textured::{TexturedMeshData, TexturedVertex},
     texture::TextureData,
     camera_controller::{CameraController, CameraControllerPlugin},
@@ -120,27 +119,25 @@ fn process_node(
 }
 
 fn main() {
-    let mut app = setup_bevy_app();
-    
-    app.add_plugins(CameraControllerPlugin)
-        .add_systems(PostStartup, setup_vulkan_renderer)
-        .add_systems(
-            Update,
-            render_frame.run_if(resource_exists::<VulkanContext>),
-        )
+    App::new()
+        .add_plugins(FloPlugin::default())
+        .add_plugins(CameraControllerPlugin)
+        .add_systems(PostStartup, setup_renderer)
+        .add_systems(Update, render_frame)
         .run();
 }
 
-#[derive(Resource)]
-struct VulkanContext(VulkanRenderer);
+struct FloContext(FloRenderer);
 
-fn setup_vulkan_renderer(
-    mut commands: Commands,
-    windows: Query<(Entity, &RawHandleWrapperHolder, &Window), With<PrimaryWindow>>,
-) {
-    let (_entity, handle_wrapper, window) = windows.single().expect("Failed to get primary window");
-    
-    println!("Window size: {:?}x{:?}", window.width(), window.height());
+fn setup_renderer(world: &mut World) {
+    let backend = world.resource::<FloConfig>().backend;
+    let (handle_wrapper, width, height) = {
+        let mut q =
+            world.query_filtered::<(&RawHandleWrapperHolder, &Window), With<PrimaryWindow>>();
+        let (h, w) = q.single(world).expect("primary window");
+        println!("Window size: {:?}x{:?}", w.width(), w.height());
+        (h.clone(), w.physical_width().max(1), w.physical_height().max(1))
+    };
     
     // Load the GLB file manually using gltf crate
     let (document, buffers, images) = gltf::import("assets/Aula.glb")
@@ -431,54 +428,47 @@ fn setup_vulkan_renderer(
     
     println!("Creating unified renderer with texture array support for {} textures", textures.len());
     
-    let renderer = VulkanRenderer::new_texture_array(
-        handle_wrapper,
-        "shaders/texture_array.vert.spv",
-        "shaders/texture_array.frag.spv",
+    let renderer = FloRenderer::new_texture_array(
+        backend,
+        &handle_wrapper,
         &mesh_data,
         &textures,
-    ).expect("Failed to create unified Vulkan renderer with texture array");
-    
-    // Calculate model center and extents
+        width,
+        height,
+    )
+    .expect("texture array renderer");
+
     let center = (min_bounds + max_bounds) * 0.5;
     let extents = max_bounds - min_bounds;
-    
     println!("Model bounds: center {:?}, extents {:?}", center, extents);
-    
-    commands.insert_resource(VulkanContext(renderer));
-    
-    // Spawn camera with controller at the center of the model
-    commands.spawn((
+
+    world.insert_non_send(FloContext(renderer));
+    world.spawn((
         Camera3d::default(),
         Transform::from_translation(center),
         CameraController::default().print_controls(),
     ));
-    
-    println!("Texture array Vulkan renderer created successfully!");
 }
 
 fn render_frame(
-    mut vulkan: ResMut<VulkanContext>,
+    mut flo: NonSendMut<FloContext>,
     mut fps_logger: Local<FpsLogger>,
     time: Res<Time>,
     camera_query: Query<&Transform, With<Camera>>,
+    config: Res<FloConfig>,
 ) {
     fps_logger.update(&time);
-    
-    // Use the camera transform from the camera entity
+
     if let Ok(camera_transform) = camera_query.single() {
-        // Calculate view-projection matrix
         let view_matrix = camera_transform.to_matrix().inverse();
-        let aspect_ratio = 1920.0 / 1080.0; // TODO: Get from window
+        let aspect_ratio = 1920.0 / 1080.0;
         let fov = std::f32::consts::PI / 3.0;
-        let near = 0.1;
-        let far = 1000.0;
-        
-        // Create projection matrix and flip Y to correct for Vulkan's coordinate system
-        let mut proj_matrix = Mat4::perspective_rh(fov, aspect_ratio, near, far);
-        proj_matrix.y_axis.y = -proj_matrix.y_axis.y; // Flip Y axis
+        let mut proj_matrix = Mat4::perspective_rh(fov, aspect_ratio, 0.1, 1000.0);
+        // Vulkan NDC Y flip; OpenGL leaves Y as-is
+        if config.resolved_kind().ok() == Some(flo::BackendKind::Vulkan) {
+            proj_matrix.y_axis.y = -proj_matrix.y_axis.y;
+        }
         let view_proj = proj_matrix * view_matrix;
-        
-        let _ = vulkan.0.render_frame_with_view_proj(view_proj);
+        flo.0.render_frame_with_view_proj(view_proj);
     }
 }

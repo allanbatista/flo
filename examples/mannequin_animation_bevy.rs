@@ -9,6 +9,7 @@ use bevy::light::DirectionalLightShadowMap;
 use bevy::world_serialization::{WorldAssetRoot, WorldInstanceReady};
 
 use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 
 // Resource to track if we've spawned the scene
 #[derive(Resource, Default)]
@@ -46,6 +47,7 @@ fn main() {
         .add_systems(Update, (
             check_gltf_loaded,
             log_fps,
+            auto_screenshot,
         ))
         .run();
 }

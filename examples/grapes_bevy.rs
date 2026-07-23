@@ -1,8 +1,13 @@
 use bevy::prelude::*;
 use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 use bevy::asset::AssetPlugin;
 use bevy::render::RenderPlugin;
 use bevy::pbr::PbrPlugin;
+use bevy::mesh::MeshPlugin;
+use bevy::light::LightPlugin;
+use bevy::gizmos::GizmoPlugin;
+use bevy::camera::CameraPlugin;
 use bevy::gltf::GltfPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
 use bevy::winit::WinitPlugin;
@@ -10,7 +15,7 @@ use bevy::image::ImagePlugin;
 use bevy::window::{WindowPlugin, Window, PresentMode};
 use bevy::a11y::AccessibilityPlugin;
 use bevy::scene::ScenePlugin;
-use bevy::world_serialization::WorldAssetRoot;
+use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
 use bevy::transform::TransformPlugin;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::KeyboardFocusLost;
@@ -32,15 +37,17 @@ fn main() {
             InputPlugin::default(),
             WinitPlugin::default(),
             TransformPlugin,
+            CameraPlugin,
+            LightPlugin,
             RenderPlugin::default(),
             ImagePlugin::default(),
             CorePipelinePlugin::default(),
             ScenePlugin,
-            PbrPlugin::default(),
-            GltfPlugin::default(),
+            (MeshPlugin, GltfPlugin::default(), PbrPlugin::default(), GizmoPlugin),
+            WorldSerializationPlugin,
         ))
         .add_systems(Startup, setup)
-        .add_systems(Update, (rotate_grapes, log_fps))
+        .add_systems(Update, (rotate_grapes, log_fps, auto_screenshot))
         .run();
 }
 

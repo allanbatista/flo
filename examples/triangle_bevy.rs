@@ -1,9 +1,15 @@
 use bevy::prelude::*;
 use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 use bevy::asset::{AssetPlugin, RenderAssetUsages};
 use bevy::render::RenderPlugin;
 use bevy::image::ImagePlugin;
 use bevy::pbr::PbrPlugin;
+use bevy::mesh::MeshPlugin;
+use bevy::light::LightPlugin;
+use bevy::gizmos::GizmoPlugin;
+use bevy::camera::CameraPlugin;
+use bevy::gltf::GltfPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
 use bevy::winit::WinitPlugin;
 use bevy::window::{WindowPlugin, Window, PresentMode};
@@ -13,6 +19,7 @@ use bevy::transform::TransformPlugin;
 use bevy::input::InputPlugin;
 
 fn main() {
+    // Bevy 0.19: PbrPlugin requires MeshPlugin (+ Camera/Light/Gizmo).
     App::new()
         .add_plugins((
             MinimalPlugins,
@@ -28,14 +35,16 @@ fn main() {
             InputPlugin::default(),
             WinitPlugin::default(),
             TransformPlugin,
+            CameraPlugin,
+            LightPlugin,
             RenderPlugin::default(),
             ImagePlugin::default(),
             CorePipelinePlugin::default(),
             ScenePlugin,
-            PbrPlugin::default(),
+            (MeshPlugin, GltfPlugin::default(), PbrPlugin::default(), GizmoPlugin),
         ))
         .add_systems(Startup, setup)
-        .add_systems(Update, log_fps)
+        .add_systems(Update, (log_fps, auto_screenshot))
         .run();
 }
 

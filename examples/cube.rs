@@ -1,51 +1,51 @@
-use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
-
-use flo::{setup_bevy_app, vulkan_renderer_unified::VulkanRenderer, fps_logger::FpsLogger};
+use flo::prelude::*;
+use flo::fps_logger::FpsLogger;
 
 fn main() {
-    let mut app = setup_bevy_app();
-    
-    app.add_systems(PostStartup, setup_vulkan_renderer)
-        .add_systems(
-            Update,
-            render_frame.run_if(resource_exists::<VulkanContext>),
-        )
+    App::new()
+        .add_plugins(FloPlugin::default())
+        .add_systems(PostStartup, setup_renderer)
+        .add_systems(Update, render_frame)
         .run();
 }
 
-#[derive(Resource)]
-struct VulkanContext {
-    renderer: VulkanRenderer,
+struct FloContext {
+    renderer: FloRenderer,
     fps_logger: FpsLogger,
 }
 
-fn setup_vulkan_renderer(
-    mut commands: Commands,
-    windows: Query<(Entity, &RawHandleWrapperHolder, &Window), With<PrimaryWindow>>,
-) {
-    let (_entity, handle_wrapper, window) = windows.single().expect("Failed to get primary window");
-    
-    println!("Window size: {:?}x{:?}", window.width(), window.height());
-    println!("Window visible: {:?}", window.visible);
-    
-    let renderer = VulkanRenderer::new_simple(
-        handle_wrapper,
+fn setup_renderer(world: &mut World) {
+    let backend = world.resource::<FloConfig>().backend;
+
+    let (handle, width, height) = {
+        let mut q = world.query_filtered::<(&RawHandleWrapperHolder, &Window), With<PrimaryWindow>>();
+        let (handle_wrapper, window) = q.single(world).expect("primary window");
+        println!("Window size: {:?}x{:?}", window.width(), window.height());
+        (
+            handle_wrapper.clone(),
+            window.physical_width().max(1),
+            window.physical_height().max(1),
+        )
+    };
+
+    let renderer = FloRenderer::new_simple_with_size(
+        backend,
+        &handle,
         "shaders/cube.vert.spv",
         "shaders/cube.frag.spv",
         36,
-    ).expect("Failed to create Vulkan renderer");
-    
-    commands.insert_resource(VulkanContext { 
+        width,
+        height,
+    )
+    .expect("Failed to create Flo renderer");
+
+    world.insert_non_send(FloContext {
         renderer,
         fps_logger: FpsLogger::new(),
     });
 }
 
-fn render_frame(
-    mut vulkan: ResMut<VulkanContext>,
-    time: Res<Time>,
-) {
-    vulkan.fps_logger.update(&time);
-    vulkan.renderer.render_frame();
+fn render_frame(mut ctx: NonSendMut<FloContext>, time: Res<Time>) {
+    ctx.fps_logger.update(&time);
+    ctx.renderer.render_frame();
 }

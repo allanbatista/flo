@@ -8,9 +8,32 @@ Installable as a path/git dependency. Backends:
 
 | Backend | Feature | Status |
 |---------|---------|--------|
-| Vulkan (`ash`) | `vulkan` | Working |
-| OpenGL (`glow`) | `opengl` | Stub (phase 2+) |
+| Vulkan (`ash`) | `vulkan` | Full examples |
+| OpenGL (`glow` + `glutin` + `egui_glow`) | `opengl` | all Flo examples (incl. egui overlay, fluid sky, skinned) |
 | Selection | `BackendPreference::{Auto,Vulkan,OpenGl}` + env `FLO_BACKEND` | Init only |
+
+```bash
+# Backend selection (init only): Auto | Vulkan | OpenGl via plugin or env
+export FLO_BACKEND=opengl   # or vulkan | auto
+cargo run --release --example triangle
+cargo run --release --example cube
+cargo run --release --example wireframe_cube
+cargo run --release --example grapes
+cargo run --release --example grapes_1000
+cargo run --release --example aula
+cargo run --release --example fluid_sim
+cargo run --release --example mannequin_animation
+cargo run --release --example egui
+```
+
+Store GPU renderers as **non-send** (`world.insert_non_send` + `NonSendMut`) so OpenGL stays on the main thread.
+
+**Clear color:** mesh examples use magenta debug clear (`CLEAR_COLOR_MAGENTA`). Triangle OpenGL clears black.
+
+**Parity notes**
+- Egui: Vulkan (`egui-ash-renderer`) and OpenGL (`egui_glow`) both paint UI overlays.
+- Fluid OpenGL: procedural sky fullscreen + water (dynamic VBO) + textured walls.
+- Mannequin: direct GLB skinned load (`scene/skinned_loader`) + procedural joints; both backends.
 
 ```toml
 # Cargo.toml (consumer)

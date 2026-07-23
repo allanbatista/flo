@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use flo::fps_logger::FpsLogger;
-use bevy::asset::{AssetPlugin, RenderAssetUsages};
+use flo::screenshot::auto_screenshot;
+use bevy::asset::AssetPlugin;
 use bevy::render::RenderPlugin;
 use bevy::pbr::PbrPlugin;
 use bevy::mesh::MeshPlugin;
@@ -45,7 +46,7 @@ fn main() {
         ))
         .init_resource::<UiState>()
         .add_systems(Startup, setup)
-        .add_systems(Update, log_fps)
+        .add_systems(Update, (log_fps, auto_screenshot))
         .add_systems(EguiPrimaryContextPass, ui_system)
         .run();
 }

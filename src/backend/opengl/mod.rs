@@ -1,18 +1,8 @@
-//! OpenGL backend (glow) — populated in later phases.
-//!
-//! Enabled with feature `opengl`.
+//! OpenGL backend (glow + glutin).
 
-#[cfg(feature = "opengl")]
-pub mod stub {
-    // ponytail: real context/renderer land in phase 2
-}
+mod advanced;
+mod context;
+mod renderer;
+mod shader;
 
-/// Placeholder until OpenGL renderer exists.
-#[derive(Debug)]
-pub struct OpenGlRenderer;
-
-impl OpenGlRenderer {
-    pub fn render_frame(&mut self) {
-        // unreachable until phase 2
-    }
-}
+pub use renderer::OpenGlRenderer;
