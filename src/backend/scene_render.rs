@@ -224,6 +224,16 @@ pub struct FloSceneRenderer {
     backend: SceneGpu,
     /// Static mesh cache (skipped for FloDynamicMesh / skinned).
     mesh_cache: HashMap<AssetId<Mesh>, MeshData>,
+    /// Categories already reported (unsupported-feature warnings fire once).
+    warned: std::collections::HashSet<&'static str>,
+}
+
+impl FloSceneRenderer {
+    fn warn_once(&mut self, key: &'static str, msg: impl FnOnce() -> String) {
+        if self.warned.insert(key) {
+            warn!("flo: {}", msg());
+        }
+    }
 }
 
 enum SceneGpu {
@@ -269,6 +279,7 @@ impl FloSceneRenderer {
         Ok(Self {
             backend,
             mesh_cache: HashMap::new(),
+            warned: std::collections::HashSet::new(),
         })
     }
 
@@ -351,6 +362,32 @@ pub fn init_flo_scene_renderer(world: &mut World) {
     }
 }
 
+/// Once-per-category warnings for whole features flo does not draw.
+pub fn flo_diagnostics(
+    mut warned: Local<u8>,
+    cams_2d: Query<(), With<Camera2d>>,
+    ui_nodes: Query<(), With<bevy::ui::Node>>,
+    tonemaps: Query<&bevy::core_pipeline::tonemapping::Tonemapping, With<Camera3d>>,
+) {
+    use bevy::core_pipeline::tonemapping::Tonemapping;
+    if *warned & 1 == 0 && !cams_2d.is_empty() {
+        warn!("flo: Camera2d found; flo renders 3D only (2D/sprites are not drawn)");
+        *warned |= 1;
+    }
+    if *warned & 2 == 0 && !ui_nodes.is_empty() {
+        warn!("flo: bevy_ui nodes found; UI is not drawn (use the egui integration)");
+        *warned |= 2;
+    }
+    if *warned & 4 == 0
+        && tonemaps
+            .iter()
+            .any(|t| !matches!(t, Tonemapping::AcesFitted))
+    {
+        warn!("flo: camera tonemapping differs from AcesFitted; flo always applies ACES fitted");
+        *warned |= 4;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn flo_render_scene(
     renderer: Option<NonSendMut<FloSceneRenderer>>,
@@ -402,6 +439,12 @@ pub fn flo_render_scene(
     };
 
     // Active camera with the lowest order (Bevy draws ascending order).
+    let n_active = cameras.iter().filter(|(cam, ..)| cam.is_active).count();
+    if n_active > 1 {
+        renderer.warn_once("multi-camera", || {
+            format!("{n_active} active Camera3d entities; flo renders only the lowest order")
+        });
+    }
     let active_cam = cameras
         .iter()
         .filter(|(cam, ..)| cam.is_active)
@@ -426,6 +469,13 @@ pub fn flo_render_scene(
         .map(|e| e.exposure())
         .unwrap_or_else(bevy_exposure_blender);
 
+    let total_lights =
+        dir_lights.iter().count() + point_lights.iter().count() + spot_lights.iter().count();
+    if total_lights > MAX_LIGHTS {
+        renderer.warn_once("light-overflow", || {
+            format!("{total_lights} lights in scene; flo uses the first {MAX_LIGHTS}")
+        });
+    }
     let (lights, n_lights) = extract_lights(&dir_lights, &point_lights, &spot_lights);
 
     let amb = ambient.as_deref().cloned().unwrap_or_default();
@@ -462,11 +512,23 @@ pub fn flo_render_scene(
         let topology = match bevy_mesh.primitive_topology() {
             PrimitiveTopology::LineList => DrawTopology::Lines,
             PrimitiveTopology::TriangleList => DrawTopology::Triangles,
-            _ => continue,
+            other => {
+                renderer.warn_once("topology", || {
+                    format!("unsupported primitive topology {other:?}; mesh skipped")
+                });
+                continue;
+            }
         };
 
         // Bevy parity: no known material → not rendered (still-loading handles too).
         let Some(mat) = resolve_material(mat3d, flo_surf, &materials) else {
+            if mat3d.is_none() && flo_surf.is_none() {
+                renderer.warn_once("no-material", || {
+                    "Mesh3d without StandardMaterial/FloSurface is not rendered \
+                     (custom Material impls are unsupported; attach a FloSurface)"
+                        .into()
+                });
+            }
             continue;
         };
         renderer.ensure_material_images(&mat, &images);

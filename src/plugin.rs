@@ -25,7 +25,7 @@ use bevy::input::keyboard::KeyboardFocusLost;
 use crate::backend::{
     engine_from_env, preference_from_env, BackendPreference, RenderEngine,
 };
-use crate::backend::scene_render::{flo_render_scene, init_flo_scene_renderer};
+use crate::backend::scene_render::{flo_diagnostics, flo_render_scene, init_flo_scene_renderer};
 
 /// Window defaults for Flo examples / host apps.
 #[derive(Clone, Debug)]
@@ -84,7 +84,7 @@ impl Plugin for FloRenderPlugin {
             });
         }
         app.add_systems(PostStartup, init_flo_scene_renderer)
-            .add_systems(Last, flo_render_scene);
+            .add_systems(Last, (flo_diagnostics, flo_render_scene));
     }
 }
 
