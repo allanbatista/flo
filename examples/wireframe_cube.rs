@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
-use vulkan_bevy_renderer::{setup_bevy_app, vulkan_renderer_unified::VulkanRenderer, mesh::{Vertex, MeshData}, fps_logger::FpsLogger};
+use flo::{setup_bevy_app, vulkan_renderer_unified::VulkanRenderer, mesh::{Vertex, MeshData}, fps_logger::FpsLogger};
 
 fn main() {
     let mut app = setup_bevy_app();

@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use vulkan_bevy_renderer::fps_logger::FpsLogger;
+use flo::fps_logger::FpsLogger;
 use bevy::asset::AssetPlugin;
 use bevy::render::RenderPlugin;
 use bevy::pbr::PbrPlugin;
@@ -15,7 +15,7 @@ use bevy::transform::TransformPlugin;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::KeyboardFocusLost;
 
-use vulkan_bevy_renderer::camera_controller::{CameraController, CameraControllerPlugin};
+use flo::camera_controller::{CameraController, CameraControllerPlugin};
 
 fn main() {
     App::new()

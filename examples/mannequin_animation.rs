@@ -18,7 +18,7 @@ use bevy::a11y::AccessibilityPlugin;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::KeyboardFocusLost;
 
-use vulkan_bevy_renderer::{
+use flo::{
     vulkan_renderer_unified::VulkanRenderer,
     skinned_mesh::SkinnedMeshData,
     utils,
@@ -218,7 +218,7 @@ fn create_vulkan_renderer_for_mesh(
 ) -> Result<(VulkanRenderer, usize), Box<dyn std::error::Error>> {
     // First create a basic renderer with new_from_mesh_data
     // Convert SkinnedMeshData to regular MeshData for initial setup
-    use vulkan_bevy_renderer::mesh::{MeshData, Vertex};
+    use flo::mesh::{MeshData, Vertex};
     
     // Create a simple sphere mesh for the base renderer
     let vertices = vec![

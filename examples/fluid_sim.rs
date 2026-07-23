@@ -3,7 +3,7 @@ use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
 use bevy::input::mouse::MouseButton;
 use std::sync::{Arc, Mutex};
 
-use vulkan_bevy_renderer::{
+use flo::{
     setup_bevy_app,
     vulkan_renderer_unified::{VulkanRenderer, PushConstants},
     mesh::{MeshData, Vertex},

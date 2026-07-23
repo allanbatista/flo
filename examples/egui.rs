@@ -4,7 +4,7 @@ use bevy::math::{Mat4, Vec3};
 use bevy::input::mouse::{MouseButton, MouseMotion, MouseWheel};
 use egui_legacy as egui;
 
-use vulkan_bevy_renderer::{
+use flo::{
     setup_bevy_app, 
     vulkan_renderer_unified::VulkanRenderer,
     fps_logger::FpsLogger,

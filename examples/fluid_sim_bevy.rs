@@ -4,7 +4,7 @@ use bevy::render::mesh::{Indices, PrimitiveTopology};
 use bevy::shader::ShaderRef;
 use bevy::asset::{Asset, RenderAssetUsages};
 use bevy::pbr::{MaterialPlugin, Material, wireframe::WireframePlugin};
-use vulkan_bevy_renderer::fps_logger::FpsLogger;
+use flo::fps_logger::FpsLogger;
 use bevy::window::{Window, WindowPlugin, PresentMode};
 
 const WATER_GRID_LEN: usize = 64;

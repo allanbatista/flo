@@ -1,10 +1,37 @@
-# Flo: Vulkan/Ash 3D Renderer Integrated with the Bevy Game Engine
+# Flo: Fast Bevy Renderers (Vulkan/ash + OpenGL/glow)
 
-## Warning
+Crate name: **`flo`**. Bevy plugin: **`FloPlugin`**.
 
-In it's current state, Flo isn't meant to be used out-of-the-box, so it's not published as a crate. If you're a gamedev who wants to use Rust + Vulkan for a 3D game, you can fork this repo, learn from it, and modify it for your use case.
+## Status
 
-PR's are much appreciated, but if not, please ⭐**star** the repo so I know you found it helpful!
+Installable as a path/git dependency. Backends:
+
+| Backend | Feature | Status |
+|---------|---------|--------|
+| Vulkan (`ash`) | `vulkan` | Working |
+| OpenGL (`glow`) | `opengl` | Stub (phase 2+) |
+| Selection | `BackendPreference::{Auto,Vulkan,OpenGl}` + env `FLO_BACKEND` | Init only |
+
+```toml
+# Cargo.toml (consumer)
+flo = { git = "https://github.com/allanbatista/flo", features = ["vulkan", "opengl"] }
+# or path = "../flo"
+```
+
+```rust
+use flo::prelude::*;
+
+fn main() {
+    App::new()
+        .add_plugins(FloPlugin {
+            backend: BackendPreference::Auto, // or Vulkan / OpenGl
+            window: FloWindowConfig::default(),
+        })
+        .run();
+}
+```
+
+Not published to crates.io yet. PRs and stars appreciated.
 
 ## Motivation
 

@@ -6,8 +6,8 @@ use std::time::Instant;
 use std::ffi::CString;
 use bevy::window::RawHandleWrapperHolder;
 
-use crate::constants::*;
-use crate::memory_pool::{MemoryPoolManager, MemoryBlock};
+use crate::util::constants::*;
+use crate::backend::vulkan::memory_pool::{MemoryPoolManager, MemoryBlock};
 
 pub struct QueueFamilyIndices {
     pub graphics_family: Option<u32>,
@@ -1664,9 +1664,9 @@ pub fn create_textured_vertex_buffer(
     physical_device: vk::PhysicalDevice,
     command_pool: vk::CommandPool,
     graphics_queue: vk::Queue,
-    vertices: &[crate::mesh_textured::TexturedVertex],
+    vertices: &[crate::scene::mesh_textured::TexturedVertex],
 ) -> Result<(vk::Buffer, vk::DeviceMemory), Box<dyn std::error::Error>> {
-    let buffer_size = (std::mem::size_of::<crate::mesh_textured::TexturedVertex>() * vertices.len()) as vk::DeviceSize;
+    let buffer_size = (std::mem::size_of::<crate::scene::mesh_textured::TexturedVertex>() * vertices.len()) as vk::DeviceSize;
     
     // Create staging buffer
     let (staging_buffer, staging_buffer_memory) = create_buffer(
@@ -1707,7 +1707,7 @@ pub fn create_textured_vertex_buffer(
     Ok((vertex_buffer, vertex_buffer_memory))
 }
 
-use crate::texture::{begin_single_time_commands, end_single_time_commands};
+use crate::backend::vulkan::texture::{begin_single_time_commands, end_single_time_commands};
 
 pub fn create_texture_array(
     instance: &ash::Instance,
@@ -1715,7 +1715,7 @@ pub fn create_texture_array(
     physical_device: vk::PhysicalDevice,
     command_pool: vk::CommandPool,
     graphics_queue: vk::Queue,
-    textures: &[crate::texture::TextureData],
+    textures: &[crate::backend::vulkan::texture::TextureData],
     width: u32,
     height: u32,
 ) -> Result<(vk::Image, vk::DeviceMemory), Box<dyn std::error::Error>> {

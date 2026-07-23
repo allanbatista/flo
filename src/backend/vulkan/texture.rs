@@ -1,31 +1,6 @@
 use ash::{vk, Instance};
 
-pub struct TextureData {
-    pub pixels: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl TextureData {
-    pub fn new(pixels: Vec<u8>, width: u32, height: u32) -> Self {
-        Self { pixels, width, height }
-    }
-    
-    pub fn placeholder() -> Self {
-        // Create a 2x2 purple texture as placeholder
-        let pixels = vec![
-            128, 0, 128, 255,  // Purple
-            255, 0, 255, 255,  // Magenta
-            255, 0, 255, 255,  // Magenta
-            128, 0, 128, 255,  // Purple
-        ];
-        Self {
-            pixels,
-            width: 2,
-            height: 2,
-        }
-    }
-}
+pub use crate::scene::texture_data::TextureData;
 
 pub struct Texture {
     pub image: vk::Image,

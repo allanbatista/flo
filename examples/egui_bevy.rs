@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use vulkan_bevy_renderer::fps_logger::FpsLogger;
+use flo::fps_logger::FpsLogger;
 use bevy::asset::{AssetPlugin, RenderAssetUsages};
 use bevy::render::RenderPlugin;
 use bevy::pbr::PbrPlugin;

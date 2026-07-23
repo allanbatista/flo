@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
 use rand::Rng;
 
-use vulkan_bevy_renderer::{
+use flo::{
     setup_bevy_app,
     vulkan_renderer_unified::VulkanRenderer,
     gltf_loader::GltfData,

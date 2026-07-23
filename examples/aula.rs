@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
 use std::collections::HashMap;
 
-use vulkan_bevy_renderer::{
+use flo::{
     setup_bevy_app,
     vulkan_renderer_unified::VulkanRenderer,
     mesh_textured::{TexturedMeshData, TexturedVertex},

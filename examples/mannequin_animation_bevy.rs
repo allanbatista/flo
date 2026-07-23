@@ -8,7 +8,7 @@ use bevy::animation::{AnimationPlayer, graph::{AnimationGraph, AnimationGraphHan
 use bevy::light::DirectionalLightShadowMap;
 use bevy::world_serialization::{WorldAssetRoot, WorldInstanceReady};
 
-use vulkan_bevy_renderer::fps_logger::FpsLogger;
+use flo::fps_logger::FpsLogger;
 
 // Resource to track if we've spawned the scene
 #[derive(Resource, Default)]

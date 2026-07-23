@@ -3026,6 +3026,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "flo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "ash-window",
+ "bevy",
+ "bevy_egui",
+ "bytemuck",
+ "egui 0.32.1",
+ "egui 0.35.0",
+ "egui-ash-renderer",
+ "fastrand",
+ "futures-lite",
+ "glow 0.16.0",
+ "gltf",
+ "image 0.24.9",
+ "itertools 0.13.0",
+ "memoffset",
+ "rand 0.8.5",
+ "raw-window-handle",
+ "threadpool",
+ "tracing-subscriber",
+ "tri-mesh",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3301,6 +3328,18 @@ dependencies = [
  "skrifa",
  "smallvec",
  "vello_common",
+]
+
+[[package]]
+name = "glow"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08"
+dependencies = [
+ "js-sys",
+ "slotmap",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -6210,32 +6249,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vulkan-bevy-renderer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ash",
- "ash-window",
- "bevy",
- "bevy_egui",
- "bytemuck",
- "egui 0.32.1",
- "egui 0.35.0",
- "egui-ash-renderer",
- "fastrand",
- "futures-lite",
- "gltf",
- "image 0.24.9",
- "itertools 0.13.0",
- "memoffset",
- "rand 0.8.5",
- "raw-window-handle",
- "threadpool",
- "tracing-subscriber",
- "tri-mesh",
-]
-
-[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6619,7 +6632,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
- "glow",
+ "glow 0.17.0",
  "glutin_wgl_sys",
  "gpu-allocator",
  "gpu-descriptor",

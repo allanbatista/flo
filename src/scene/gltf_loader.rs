@@ -1,4 +1,5 @@
-use crate::{mesh::MeshData, texture::TextureData, mesh::Vertex};
+use crate::scene::mesh::{MeshData, Vertex};
+use crate::scene::texture_data::TextureData;
 use gltf;
 use std::path::Path;
 

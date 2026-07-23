@@ -188,7 +188,7 @@ impl MemoryPoolManager {
             
             let mem_requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
             
-            let memory_type_index = crate::vulkan_common::find_memory_type(
+            let memory_type_index = crate::backend::vulkan::common::find_memory_type(
                 instance,
                 physical_device,
                 mem_requirements.memory_type_bits,

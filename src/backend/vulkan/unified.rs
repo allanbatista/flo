@@ -5,14 +5,14 @@ use bevy::math::{Mat4, Vec3};
 use egui_legacy as egui;
 use std::mem;
 use memoffset::offset_of;
-use crate::vulkan_common::*;
-use crate::constants::*;
-use crate::mesh::{Vertex, MeshData};
-use crate::skinned_mesh::{SkinnedVertex, SkinnedMeshData};
-use crate::mesh_textured::{TexturedMeshData, TexturedVertex};
-use crate::texture::{TextureData, Texture};
-use crate::egui_integration::EguiIntegration;
-use crate::memory_pool::{MemoryPoolManager, MemoryBlock};
+use crate::backend::vulkan::common::*;
+use crate::util::constants::*;
+use crate::scene::mesh::{Vertex, MeshData};
+use crate::scene::skinned_mesh::{SkinnedVertex, SkinnedMeshData};
+use crate::scene::mesh_textured::{TexturedMeshData, TexturedVertex};
+use crate::backend::vulkan::texture::{TextureData, Texture};
+use crate::backend::vulkan::egui::EguiIntegration;
+use crate::backend::vulkan::memory_pool::{MemoryPoolManager, MemoryBlock};
 
 // Optional resources for different renderer configurations
 pub struct BufferResources {
@@ -416,7 +416,7 @@ impl VulkanRenderer {
         )?;
         
         let texture_array_view = create_texture_array_view(&core.device, texture_array, layer_count)?;
-        let texture_sampler = crate::vulkan_common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
+        let texture_sampler = crate::backend::vulkan::common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
         
         // Create descriptor resources
         let binding = vk::DescriptorSetLayoutBinding::default()
@@ -599,7 +599,7 @@ impl VulkanRenderer {
         // Create texture resources if path provided
         let (textures, descriptor_set_layout) = if let Some(path) = texture_path {
             // Create texture resources
-            let (texture_image, texture_image_memory) = crate::vulkan_common::create_texture_image(
+            let (texture_image, texture_image_memory) = crate::backend::vulkan::common::create_texture_image(
                 &core.instance,
                 &core.device,
                 core.physical_device,
@@ -608,8 +608,8 @@ impl VulkanRenderer {
                 path,
             )?;
             
-            let texture_image_view = crate::vulkan_common::create_texture_image_view(&core.device, texture_image)?;
-            let texture_sampler = crate::vulkan_common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
+            let texture_image_view = crate::backend::vulkan::common::create_texture_image_view(&core.device, texture_image)?;
+            let texture_sampler = crate::backend::vulkan::common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
             
             // Create descriptor resources
             let binding = vk::DescriptorSetLayoutBinding::default()
@@ -800,7 +800,7 @@ impl VulkanRenderer {
         // Create texture resources if path provided
         let (textures, descriptor_set_layout) = if let Some(path) = texture_path {
             // Create texture resources
-            let (texture_image, texture_image_memory) = crate::vulkan_common::create_texture_image(
+            let (texture_image, texture_image_memory) = crate::backend::vulkan::common::create_texture_image(
                 &core.instance,
                 &core.device,
                 core.physical_device,
@@ -809,8 +809,8 @@ impl VulkanRenderer {
                 path,
             )?;
             
-            let texture_image_view = crate::vulkan_common::create_texture_image_view(&core.device, texture_image)?;
-            let texture_sampler = crate::vulkan_common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
+            let texture_image_view = crate::backend::vulkan::common::create_texture_image_view(&core.device, texture_image)?;
+            let texture_sampler = crate::backend::vulkan::common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
             
             // Create descriptor resources
             let binding = vk::DescriptorSetLayoutBinding::default()
@@ -948,7 +948,7 @@ impl VulkanRenderer {
         )?;
         
         // Create texture resources
-        let (texture_image, texture_image_memory) = crate::vulkan_common::create_texture_image(
+        let (texture_image, texture_image_memory) = crate::backend::vulkan::common::create_texture_image(
             &core.instance,
             &core.device,
             core.physical_device,
@@ -957,8 +957,8 @@ impl VulkanRenderer {
             texture_path,
         )?;
         
-        let texture_image_view = crate::vulkan_common::create_texture_image_view(&core.device, texture_image)?;
-        let texture_sampler = crate::vulkan_common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
+        let texture_image_view = crate::backend::vulkan::common::create_texture_image_view(&core.device, texture_image)?;
+        let texture_sampler = crate::backend::vulkan::common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
         
         // Create descriptor resources
         let binding = vk::DescriptorSetLayoutBinding::default()
@@ -1087,7 +1087,7 @@ impl VulkanRenderer {
         )?;
         
         // Create texture resources
-        let (texture_image, texture_image_memory) = crate::vulkan_common::create_texture_image(
+        let (texture_image, texture_image_memory) = crate::backend::vulkan::common::create_texture_image(
             &core.instance,
             &core.device,
             core.physical_device,
@@ -1096,8 +1096,8 @@ impl VulkanRenderer {
             texture_path,
         )?;
         
-        let texture_image_view = crate::vulkan_common::create_texture_image_view(&core.device, texture_image)?;
-        let texture_sampler = crate::vulkan_common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
+        let texture_image_view = crate::backend::vulkan::common::create_texture_image_view(&core.device, texture_image)?;
+        let texture_sampler = crate::backend::vulkan::common::create_texture_sampler(&core.instance, &core.device, core.physical_device)?;
         
         // Create descriptor resources
         let binding = vk::DescriptorSetLayoutBinding::default()
@@ -1980,7 +1980,7 @@ impl VulkanRenderer {
             // Create joint buffer for this mesh
             let buffer_size = (std::mem::size_of::<Mat4>() * 128) as vk::DeviceSize;
             
-            let (joint_buffer, joint_buffer_memory) = crate::vulkan_common::create_buffer(
+            let (joint_buffer, joint_buffer_memory) = crate::backend::vulkan::common::create_buffer(
                 &self.core.instance,
                 &self.core.device,
                 self.core.physical_device,
@@ -2040,7 +2040,7 @@ impl VulkanRenderer {
         }
         
         // Create texture resources
-        let (texture_image, texture_image_memory) = crate::vulkan_common::create_texture_image(
+        let (texture_image, texture_image_memory) = crate::backend::vulkan::common::create_texture_image(
             &self.core.instance,
             &self.core.device,
             self.core.physical_device,
@@ -2049,8 +2049,8 @@ impl VulkanRenderer {
             texture_path,
         )?;
         
-        let texture_image_view = crate::vulkan_common::create_texture_image_view(&self.core.device, texture_image)?;
-        let texture_sampler = crate::vulkan_common::create_texture_sampler(&self.core.instance, &self.core.device, self.core.physical_device)?;
+        let texture_image_view = crate::backend::vulkan::common::create_texture_image_view(&self.core.device, texture_image)?;
+        let texture_sampler = crate::backend::vulkan::common::create_texture_sampler(&self.core.instance, &self.core.device, self.core.physical_device)?;
         
         // Create descriptor resources
         let binding = vk::DescriptorSetLayoutBinding::default()
@@ -2406,7 +2406,7 @@ impl VulkanRenderer {
             "assets/Stone Wall/Stone_Wall_ambientOcclusion.jpg",
         )?;
         
-        let sampler = crate::texture::create_texture_sampler(&self.core.device)?;
+        let sampler = crate::backend::vulkan::texture::create_texture_sampler(&self.core.device)?;
         
         let textures = vec![&wall_base_color, &wall_normal, &wall_roughness, &wall_ao];
         

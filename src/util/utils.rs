@@ -11,7 +11,7 @@ use bevy::{
     }
 };
 
-use crate::skinned_mesh::{SkinnedVertex, SkinnedMeshData};
+use crate::scene::skinned_mesh::{SkinnedVertex, SkinnedMeshData};
 
 // Resource to store extracted mesh data
 #[derive(Resource, Default)]

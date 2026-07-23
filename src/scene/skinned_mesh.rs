@@ -30,46 +30,42 @@ impl SkinnedVertex {
         }
     }
     
+    #[cfg(feature = "vulkan")]
     pub fn get_binding_description() -> ash::vk::VertexInputBindingDescription {
         ash::vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(std::mem::size_of::<SkinnedVertex>() as u32)
             .input_rate(ash::vk::VertexInputRate::VERTEX)
     }
-    
+
+    #[cfg(feature = "vulkan")]
     pub fn get_attribute_descriptions() -> Vec<ash::vk::VertexInputAttributeDescription> {
         vec![
-            // Position
             ash::vk::VertexInputAttributeDescription::default()
                 .binding(0)
                 .location(0)
                 .format(ash::vk::Format::R32G32B32_SFLOAT)
                 .offset(0),
-            // Normal
             ash::vk::VertexInputAttributeDescription::default()
                 .binding(0)
                 .location(1)
                 .format(ash::vk::Format::R32G32B32_SFLOAT)
                 .offset(12),
-            // UV
             ash::vk::VertexInputAttributeDescription::default()
                 .binding(0)
                 .location(2)
                 .format(ash::vk::Format::R32G32_SFLOAT)
                 .offset(24),
-            // Color
             ash::vk::VertexInputAttributeDescription::default()
                 .binding(0)
                 .location(3)
                 .format(ash::vk::Format::R32G32B32A32_SFLOAT)
                 .offset(32),
-            // Joint Indices
             ash::vk::VertexInputAttributeDescription::default()
                 .binding(0)
                 .location(4)
                 .format(ash::vk::Format::R32G32B32A32_UINT)
                 .offset(48),
-            // Joint Weights
             ash::vk::VertexInputAttributeDescription::default()
                 .binding(0)
                 .location(5)
