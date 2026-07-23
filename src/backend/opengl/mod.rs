@@ -1,7 +1,7 @@
 //! OpenGL backend (glow + glutin).
 
-mod advanced;
-mod context;
+pub mod advanced;
+pub mod context;
 mod renderer;
 mod shader;
 

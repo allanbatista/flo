@@ -1,70 +1,85 @@
 use flo::prelude::*;
+use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
 use flo::fps_logger::FpsLogger;
-use flo::gltf_loader::GltfData;
+use flo::screenshot::auto_screenshot;
 use rand::Rng;
 
 fn main() {
     App::new()
-        .add_plugins(FloPlugin::default())
-        .add_systems(PostStartup, setup_renderer)
-        .add_systems(Update, render_frame)
+        .add_plugins((
+            FloPlugin::default(),
+            WorldSerializationPlugin,
+        ))
+        .add_systems(Startup, setup)
+        .add_systems(Update, (rotate_grapes, log_fps, auto_screenshot))
         .run();
 }
 
-struct FloContext {
-    renderer: FloRenderer,
-    fps_logger: FpsLogger,
-}
+#[derive(Component)]
+struct Grapes;
 
-fn setup_renderer(world: &mut World) {
-    let backend = world.resource::<FloConfig>().backend;
-
-    let (handle, width, height) = {
-        let mut q =
-            world.query_filtered::<(&RawHandleWrapperHolder, &Window), With<PrimaryWindow>>();
-        let (handle_wrapper, window) = q.single(world).expect("primary window");
-        println!("Window size: {:?}x{:?}", window.width(), window.height());
-        (
-            handle_wrapper.clone(),
-            window.physical_width().max(1),
-            window.physical_height().max(1),
-        )
-    };
-
+fn setup(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+) {
+    println!("Setting up scene with 1000 grapes...");
+    
     let mut rng = rand::thread_rng();
-    let mut instance_positions = Vec::with_capacity(1000);
+    
+    // Spawn 1000 grape models at random positions
     for _ in 0..1000 {
-        instance_positions.push([
-            rng.gen_range(-10.0..10.0),
-            rng.gen_range(-7.0..7.0),
-            rng.gen_range(-5.0..5.0),
-        ]);
+        // Keep them close together for a dense cloud
+        let x = rng.gen_range(-1.0..1.0);
+        let y = rng.gen_range(-0.5..0.5);
+        let z = rng.gen_range(-0.5..0.5);
+        
+        commands.spawn((
+            WorldAssetRoot(asset_server.load("red_grapes_wjbgdiz_low.glb#Scene0")),
+            Transform::from_xyz(x, y, z)
+                .with_scale(Vec3::splat(1.0)), // Much larger scale
+            Grapes,
+        ));
     }
-    println!("Generated {} random positions", instance_positions.len());
-
-    let gltf_data =
-        GltfData::load_from_file("assets/red_grapes_wjbgdiz_low.glb").expect("load GLB");
-    let texture = gltf_data.texture_data.as_ref();
-
-    let renderer = FloRenderer::new_textured_instanced(
-        backend,
-        &handle,
-        &gltf_data.mesh_data,
-        texture,
-        &instance_positions,
-        width,
-        height,
-        false, // CW (matches previous grapes_1000 example)
-    )
-    .expect("create Flo instanced renderer");
-
-    world.insert_non_send(FloContext {
-        renderer,
-        fps_logger: FpsLogger::new(),
+    println!("Spawned 1000 grape scenes");
+    
+    // Add a camera positioned to see all the grapes
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 0.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    println!("Camera positioned at (0, 0, 3)");
+    
+    // Add strong lighting
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 50000.0,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -45.0_f32.to_radians(), 45.0_f32.to_radians(), 0.0)),
+    ));
+    
+    // Add ambient light for better visibility
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::WHITE,
+        brightness: 800.0,
+        affects_lightmapped_meshes: false,
     });
 }
 
-fn render_frame(mut ctx: NonSendMut<FloContext>, time: Res<Time>) {
-    ctx.fps_logger.update(&time);
-    ctx.renderer.render_frame_instanced();
+fn rotate_grapes(
+    mut query: Query<&mut Transform, With<Grapes>>,
+    time: Res<Time>,
+) {
+    for mut transform in query.iter_mut() {
+        // Rotate at the same speed as the Vulkan renderer (0.5 radians per second)
+        transform.rotation = Quat::from_rotation_y(time.elapsed_secs() * 0.5);
+    }
+}
+
+fn log_fps(
+    mut fps_logger: Local<FpsLogger>,
+    time: Res<Time>,
+) {
+    fps_logger.update(&time);
 }

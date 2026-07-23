@@ -71,7 +71,8 @@ pub mod utils {
 // --- Public surface ---
 pub use plugin::{FloConfig, FloPlugin, FloWindowConfig};
 pub use backend::{
-    resolve_backend, BackendKind, BackendPreference, FloRenderer,
+    engine_from_env, resolve_backend, BackendKind, BackendPreference, FloRenderer,
+    FloSceneRenderer, RenderEngine,
 };
 
 #[cfg(feature = "vulkan")]
@@ -80,7 +81,8 @@ pub use ash;
 /// Convenient imports for host apps and examples.
 pub mod prelude {
     pub use crate::{
-        BackendKind, BackendPreference, FloConfig, FloPlugin, FloRenderer, FloWindowConfig,
+        BackendKind, BackendPreference, FloConfig, FloPlugin, FloRenderer, FloSceneRenderer,
+        FloWindowConfig, RenderEngine,
     };
     pub use bevy::prelude::*;
     pub use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
@@ -88,7 +90,7 @@ pub mod prelude {
 
 /// Legacy bootstrap: thin wrapper over [`FloPlugin`].
 pub fn setup_bevy_app() -> bevy::app::App {
-    setup_bevy_app_with_window(2560.0, 1440.0, "Flo Engine Example")
+    setup_bevy_app_with_window(1280.0, 720.0, "Flo Engine Example")
 }
 
 /// Legacy bootstrap with window size/title.
@@ -97,11 +99,13 @@ pub fn setup_bevy_app_with_window(width: f32, height: f32, title: &str) -> bevy:
 
     let mut app = App::new();
     app.add_plugins(FloPlugin {
+        engine: engine_from_env(RenderEngine::Flo),
         backend: BackendPreference::Auto,
         window: FloWindowConfig {
             width,
             height,
             title: title.to_string(),
+            ..Default::default()
         },
     });
     app

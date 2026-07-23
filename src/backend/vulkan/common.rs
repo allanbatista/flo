@@ -882,8 +882,8 @@ impl VulkanCore {
             handle_wrapper,
             with_depth,
             vk::Extent2D {
-                width: 2560,
-                height: 1440,
+                width: 1280,
+                height: 720,
             },
         )
     }

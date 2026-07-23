@@ -32,64 +32,28 @@ name = "grapes"
 path = "examples/grapes.rs"
 
 [[example]]
-name = "aula_bevy"
-path = "examples/aula_bevy.rs"
-
-[[example]]
-name = "grapes_bevy"
-path = "examples/grapes_bevy.rs"
-
-[[example]]
 name = "grapes_1000"
 path = "examples/grapes_1000.rs"
-
-[[example]]
-name = "grapes_1000_bevy"
-path = "examples/grapes_1000_bevy.rs"
-
-[[example]]
-name = "fluid_sim"
-path = "examples/fluid_sim.rs"
-
-[[example]]
-name = "fluid_sim_bevy"
-path = "examples/fluid_sim_bevy.rs"
-
-[[example]]
-name = "inspect_glb"
-path = "examples/inspect_glb.rs"
 
 [[example]]
 name = "aula"
 path = "examples/aula.rs"
 
 [[example]]
+name = "fluid_sim"
+path = "examples/fluid_sim.rs"
+
+[[example]]
+name = "inspect_glb"
+path = "examples/inspect_glb.rs"
+
+[[example]]
 name = "mannequin_animation"
 path = "examples/mannequin_animation.rs"
 
 [[example]]
-name = "mannequin_animation_bevy"
-path = "examples/mannequin_animation_bevy.rs"
-
-[[example]]
 name = "egui"
 path = "examples/egui.rs"
-
-[[example]]
-name = "triangle_bevy"
-path = "examples/triangle_bevy.rs"
-
-[[example]]
-name = "cube_bevy"
-path = "examples/cube_bevy.rs"
-
-[[example]]
-name = "wireframe_cube_bevy"
-path = "examples/wireframe_cube_bevy.rs"
-
-[[example]]
-name = "egui_bevy"
-path = "examples/egui_bevy.rs"
 
 [dependencies]
 anyhow = "1.0"

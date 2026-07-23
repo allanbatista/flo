@@ -1,57 +1,57 @@
 use flo::prelude::*;
 use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::Mesh;
 
 fn main() {
     App::new()
         .add_plugins(FloPlugin::default())
-        .add_systems(PostStartup, setup_renderer)
-        .add_systems(Update, render_frame)
+        .add_systems(Startup, setup)
+        .add_systems(Update, (log_fps, auto_screenshot))
         .run();
 }
 
-struct FloContext {
-    renderer: FloRenderer,
-    fps_logger: FpsLogger,
+fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let mut mesh = Mesh::new(
+        bevy::render::mesh::PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [0.0, 0.5, 0.0],
+            [-0.5, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+        ],
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 3]);
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vec![[0.5, 0.0], [0.0, 1.0], [1.0, 1.0]],
+    );
+
+    commands.spawn((
+        Mesh3d(meshes.add(mesh)),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.0, 0.0),
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+    ));
+
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 0.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
 }
 
-fn setup_renderer(world: &mut World) {
-    let backend = world.resource::<FloConfig>().backend;
-
-    let (handle, width, height) = {
-        let mut q = world.query_filtered::<(&RawHandleWrapperHolder, &Window), With<PrimaryWindow>>();
-        let (handle_wrapper, window) = q.single(world).expect("primary window");
-        println!(
-            "Window size: {:?}x{:?} visible={:?}",
-            window.width(),
-            window.height(),
-            window.visible
-        );
-        (
-            handle_wrapper.clone(),
-            window.physical_width().max(1),
-            window.physical_height().max(1),
-        )
-    };
-
-    let renderer = FloRenderer::new_simple_with_size(
-        backend,
-        &handle,
-        "shaders/triangle.vert.spv",
-        "shaders/triangle.frag.spv",
-        3,
-        width,
-        height,
-    )
-    .expect("Failed to create Flo renderer");
-
-    // NonSend keeps OpenGL on the main thread (context is thread-bound).
-    world.insert_non_send(FloContext {
-        renderer,
-        fps_logger: FpsLogger::new(),
-    });
-}
-
-fn render_frame(mut ctx: NonSendMut<FloContext>, time: Res<Time>) {
-    ctx.fps_logger.update(&time);
-    ctx.renderer.render_frame();
+fn log_fps(mut fps_logger: Local<FpsLogger>, time: Res<Time>) {
+    fps_logger.update(&time);
 }

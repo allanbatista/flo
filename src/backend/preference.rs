@@ -1,10 +1,44 @@
-//! Backend selection at init only (no runtime switch).
+//! Engine + GPU backend selection at init only (no runtime switch).
 
 use std::env;
 use std::fmt;
 use std::str::FromStr;
 
-/// How the app wants a backend chosen. Resolved once at startup.
+/// High-level render engine: Bevy wgpu vs Flo (Vulkan/OpenGL).
+/// Chosen via env `BACKEND=bevy|flo` (default: flo).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderEngine {
+    /// Flo ash/glow path (extract Bevy scene → custom GPU).
+    #[default]
+    Flo,
+    /// Stock Bevy wgpu / PBR path.
+    Bevy,
+}
+
+impl fmt::Display for RenderEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Flo => write!(f, "flo"),
+            Self::Bevy => write!(f, "bevy"),
+        }
+    }
+}
+
+impl FromStr for RenderEngine {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flo" | "native" | "custom" => Ok(Self::Flo),
+            "bevy" | "wgpu" => Ok(Self::Bevy),
+            other => Err(format!(
+                "unknown BACKEND '{other}' (expected bevy|flo)"
+            )),
+        }
+    }
+}
+
+/// GPU API under Flo engine. Resolved once at startup via `FLO_BACKEND`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendPreference {
     /// Prefer Vulkan when available, else OpenGL.
@@ -14,7 +48,7 @@ pub enum BackendPreference {
     OpenGl,
 }
 
-/// Concrete backend after resolution.
+/// Concrete GPU backend after resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
     Vulkan,
@@ -49,9 +83,23 @@ impl FromStr for BackendPreference {
             "vulkan" | "vk" | "ash" => Ok(Self::Vulkan),
             "opengl" | "gl" | "glow" => Ok(Self::OpenGl),
             other => Err(format!(
-                "unknown backend '{other}' (expected auto|vulkan|opengl)"
+                "unknown FLO_BACKEND '{other}' (expected auto|vulkan|opengl)"
             )),
         }
+    }
+}
+
+/// `BACKEND` env → engine (fallback if unset/invalid).
+pub fn engine_from_env(fallback: RenderEngine) -> RenderEngine {
+    match env::var("BACKEND") {
+        Ok(value) => match value.parse() {
+            Ok(engine) => engine,
+            Err(err) => {
+                eprintln!("flo: {err}; using {fallback}");
+                fallback
+            }
+        },
+        Err(_) => fallback,
     }
 }
 
@@ -115,6 +163,14 @@ mod tests {
         assert_eq!("opengl".parse::<BackendPreference>().unwrap(), BackendPreference::OpenGl);
         assert_eq!("glow".parse::<BackendPreference>().unwrap(), BackendPreference::OpenGl);
         assert!("metal".parse::<BackendPreference>().is_err());
+    }
+
+    #[test]
+    fn parse_engine() {
+        assert_eq!("flo".parse::<RenderEngine>().unwrap(), RenderEngine::Flo);
+        assert_eq!("bevy".parse::<RenderEngine>().unwrap(), RenderEngine::Bevy);
+        assert_eq!("wgpu".parse::<RenderEngine>().unwrap(), RenderEngine::Bevy);
+        assert!("metal".parse::<RenderEngine>().is_err());
     }
 
     #[test]

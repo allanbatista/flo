@@ -1,154 +1,195 @@
-//! Skinned mannequin — dual backend via direct GLB load (no Bevy asset pipeline).
-
+use flo::prelude::*;
+use bevy::gltf::Gltf;
+use bevy::animation::{AnimationPlayer, graph::{AnimationGraph, AnimationGraphHandle, AnimationNodeIndex}};
+use bevy::light::DirectionalLightShadowMap;
+use bevy::world_serialization::{WorldAssetRoot, WorldInstanceReady};
+use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
+// Set this to true to render multiple instanced mannequins, false for single mannequin
 const SHOW_MULTIPLE: bool = true;
 
-use flo::prelude::*;
-use flo::fps_logger::FpsLogger;
-use flo::scene::skinned_loader::{animate_joints_procedural, load_skinned_glb};
+// Resource to track if we've spawned the scene
+#[derive(Resource, Default)]
+struct SceneState {
+    handle: Handle<Gltf>,
+    loaded: bool,
+    scene_spawned: bool,
+}
+
+// Resource to store animations
+#[derive(Resource)]
+struct Animations {
+    graph: Handle<AnimationGraph>,
+    node_index: AnimationNodeIndex,
+}
+
+// Component to mark mannequin entities
+#[derive(Component)]
+struct Mannequin;
 
 fn main() {
     App::new()
-        .add_plugins(FloPlugin {
-            backend: BackendPreference::Auto,
-            window: FloWindowConfig {
-                width: 800.0,
-                height: 600.0,
-                title: "Mannequin Animation (Flo)".into(),
-            },
-        })
-        .add_systems(PostStartup, setup_renderer)
-        .add_systems(Update, render_frame)
+        .add_plugins((
+            FloPlugin::default(),
+            bevy::world_serialization::WorldSerializationPlugin,
+        ))
+        .insert_resource(DirectionalLightShadowMap { size: 2048 })
+        .insert_resource(SceneState::default())
+        .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (check_gltf_loaded, log_fps, auto_screenshot),
+        )
         .run();
 }
 
-struct FloContext {
-    renderer: FloRenderer,
-    joints: Vec<bevy::math::Mat4>,
-    fps_logger: FpsLogger,
-}
-
-fn setup_renderer(world: &mut World) {
-    let backend = world.resource::<FloConfig>().backend;
-    let (handle, width, height) = {
-        let mut q =
-            world.query_filtered::<(&RawHandleWrapperHolder, &Window), With<PrimaryWindow>>();
-        let (h, w) = q.single(world).expect("primary window");
-        (
-            h.clone(),
-            w.physical_width().max(1),
-            w.physical_height().max(1),
-        )
-    };
-
-    let mesh = load_skinned_glb("assets/mannequin.glb").expect("load mannequin.glb");
-    let joints = mesh.joint_matrices.clone();
-
-    let positions: Vec<[f32; 3]> = if SHOW_MULTIPLE {
-        vec![
-            [-2.0, 0.0, 0.0],
-            [-1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [2.0, 0.0, 0.0],
-        ]
-    } else {
-        vec![[0.0, 0.0, 0.0]]
-    };
-
-    let kind = flo::resolve_backend(backend).expect("backend");
-    let renderer = match kind {
-        flo::BackendKind::OpenGl => {
-            FloRenderer::new_skinned(
-                BackendPreference::OpenGl,
-                &handle,
-                &mesh,
-                &positions,
-                width,
-                height,
-            )
-            .expect("opengl skinned")
-            .0
-        }
-        flo::BackendKind::Vulkan => {
-            // Full Vulkan multi-mesh skinned path via existing constructors.
-            use flo::mesh::{MeshData, Vertex};
-            use flo::vulkan_renderer_unified::VulkanRenderer;
-            let stub = MeshData {
-                vertices: vec![Vertex {
-                    position: [0.0, 0.0, 0.0],
-                    normal: [0.0, 1.0, 0.0],
-                    uv: [0.0, 0.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                }],
-                indices: vec![0],
-            };
-            let mut vk = VulkanRenderer::new_from_mesh_data(
-                &handle,
-                "shaders/mesh.vert.spv",
-                "shaders/mesh.frag.spv",
-                &stub,
-                1,
-            )
-            .expect("vk base");
-            if SHOW_MULTIPLE {
-                vk.add_skinned_pipeline(
-                    "skinned_instanced",
-                    "shaders/skinned_instanced.vert.spv",
-                    "shaders/mesh.frag.spv",
-                    true,
-                )
-                .expect("skinned pipeline");
-                vk.add_skinned_mesh_instanced(
-                    &mesh,
-                    &positions,
-                    Some("skinned_instanced".into()),
-                )
-                .expect("add skinned");
-            } else {
-                vk.add_skinned_pipeline(
-                    "skinned",
-                    "shaders/skinned_full.vert.spv",
-                    "shaders/mesh.frag.spv",
-                    false,
-                )
-                .expect("skinned pipeline");
-                vk.add_skinned_mesh_instanced(&mesh, &[[0.0, 0.0, 0.0]], Some("skinned".into()))
-                    .expect("add skinned");
-            }
-            FloRenderer::Vulkan(vk)
-        }
-    };
-
-    println!("Mannequin ready (backend={kind}, instances={})", positions.len());
-    world.insert_non_send(FloContext {
-        renderer,
-        joints,
-        fps_logger: FpsLogger::new(),
+fn setup(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut scene_state: ResMut<SceneState>,
+) {
+    // Load the GLTF file
+    scene_state.handle = asset_server.load("mannequin.glb");
+    
+    // Setup camera - positioned to match the Vulkan example
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(1.0, 0.5, 5.0).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y), // Use Y up instead of NEG_Y
+        Projection::Perspective(PerspectiveProjection {
+            fov: 60.0_f32.to_radians(),
+            near: 0.1,
+            far: 1000.0,
+            ..default()
+        }),
+    ));
+    
+    // Add lighting to match the Vulkan renderer's appearance
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 10000.0,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::PI / 4.0)),
+    ));
+    
+    // Add some ambient light
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::WHITE,
+        brightness: 500.0,
+        affects_lightmapped_meshes: false,
     });
+    
+    println!("Setup complete - loading mannequin.glb");
 }
 
-fn render_frame(mut ctx: NonSendMut<FloContext>, time: Res<Time>) {
-    ctx.fps_logger.update(&time);
-    animate_joints_procedural(&mut ctx.joints, time.elapsed_secs());
-    let joints = ctx.joints.clone();
-    let view = bevy::math::Mat4::look_at_rh(
-        bevy::math::Vec3::new(1.0, 0.5, 5.0),
-        bevy::math::Vec3::new(0.0, 1.0, 0.0),
-        bevy::math::Vec3::NEG_Y,
-    );
-    let proj =
-        bevy::math::Mat4::perspective_rh(60.0_f32.to_radians(), 800.0 / 600.0, 0.1, 1000.0);
-
-    match &mut ctx.renderer {
-        #[cfg(feature = "vulkan")]
-        FloRenderer::Vulkan(vk) => {
-            vk.update_mesh_joint_matrices(0, &joints);
-            vk.render_frame_with_camera_multi(view, proj);
+fn check_gltf_loaded(
+    mut scene_state: ResMut<SceneState>,
+    gltf_assets: Res<Assets<Gltf>>,
+    mut commands: Commands,
+    mut animation_graphs: ResMut<Assets<AnimationGraph>>,
+) {
+    if scene_state.scene_spawned {
+        return;
+    }
+    
+    // Check if the GLTF is loaded
+    if let Some(gltf) = gltf_assets.get(&scene_state.handle) {
+        if !scene_state.loaded {
+            scene_state.loaded = true;
+            
+            // Log available animations
+            if !gltf.animations.is_empty() {
+                println!("Found {} animations", gltf.animations.len());
+                for (i, _) in gltf.animations.iter().enumerate() {
+                    println!("  Animation {}", i);
+                }
+                
+                // Create animation graph from the first animation
+                let mut graph = AnimationGraph::new();
+                let node_index = graph.add_clip(
+                    gltf.animations[0].clone(),
+                    1.0,
+                    graph.root,
+                );
+                let graph_handle = animation_graphs.add(graph);
+                
+                // Store the animations resource
+                commands.insert_resource(Animations {
+                    graph: graph_handle,
+                    node_index,
+                });
+            }
         }
-        #[cfg(feature = "opengl")]
-        FloRenderer::OpenGl(gl) => {
-            gl.update_skinned_joints(&joints);
-            gl.render_frame_with_camera_multi(view, proj);
+        
+        if !scene_state.scene_spawned {
+            // Spawn the mannequin scene
+            if !gltf.scenes.is_empty() {
+                if SHOW_MULTIPLE {
+                    // Spawn multiple instances
+                    let positions = [
+                        Vec3::new(-2.0, 0.0, 0.0),
+                        Vec3::new(-1.0, 0.0, 0.0),
+                        Vec3::new(0.0, 0.0, 0.0),
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(2.0, 0.0, 0.0),
+                    ];
+                    
+                    for (i, pos) in positions.iter().enumerate() {
+                        commands.spawn((
+                            WorldAssetRoot(gltf.scenes[0].clone()),
+                            Transform::from_translation(*pos),
+                            Mannequin,
+                            Name::new(format!("Mannequin_{}", i)),
+                        ))
+                        .observe(setup_animation);
+                    }
+                    println!("Spawned {} mannequin instances", positions.len());
+                } else {
+                    // Spawn single mannequin at origin
+                    commands.spawn((
+                        WorldAssetRoot(gltf.scenes[0].clone()),
+                        Transform::default(),
+                        Mannequin,
+                        Name::new("Mannequin"),
+                    ))
+                    .observe(setup_animation);
+                    println!("Spawned single mannequin scene");
+                }
+                
+                scene_state.scene_spawned = true;
+            }
         }
     }
+}
+
+fn setup_animation(
+    trigger: On<WorldInstanceReady>,
+    animations: Res<Animations>,
+    mut commands: Commands,
+    children_query: Query<&Children>,
+    mut players: Query<&mut AnimationPlayer>,
+) {
+    let entity = trigger.event_target();
+    println!("Scene instance ready for entity {:?}", entity);
+    
+    // Iterate through all descendants of the spawned scene
+    for child in children_query.iter_descendants(entity) {
+        if let Ok(mut player) = players.get_mut(child) {
+            // Add the animation graph handle and play the animation
+            commands
+                .entity(child)
+                .insert(AnimationGraphHandle(animations.graph.clone()));
+            
+            player.play(animations.node_index).repeat();
+            println!("Started animation playback for entity {:?}", child);
+        }
+    }
+}
+
+fn log_fps(
+    time: Res<Time>,
+    mut fps_logger: Local<FpsLogger>,
+) {
+    fps_logger.update(&time);
 }

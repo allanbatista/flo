@@ -54,8 +54,8 @@ impl FloRenderer {
             vert_shader_path,
             frag_shader_path,
             vertex_count,
-            2560,
-            1440,
+            1280,
+            720,
         )
     }
 

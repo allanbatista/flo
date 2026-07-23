@@ -109,8 +109,11 @@ impl MeshData {
             vertices.push(Vertex::with_color(position, normal, uv, color));
         }
         
-        let indices = mesh.indices()?.iter().map(|i| i as u32).collect();
-        
+        let indices = match mesh.indices() {
+            Some(idx) => idx.iter().map(|i| i as u32).collect(),
+            None => (0..positions.len() as u32).collect(),
+        };
+
         Some(MeshData::new(vertices, indices))
     }
 }
