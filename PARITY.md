@@ -14,12 +14,14 @@ Concluído e validado pelo harness RMSE (`scripts/parity_check.sh`):
 ✅ F2 assets mutáveis (re-upload/liberação) ·
 ✅ F3 tonemapping (TonyMcMapface default + 8 modos, LUT 3D) ·
 ✅ F4 frustum culling + RenderLayers + present_mode ·
-✅ F5 (parcial) refactor do shadow pass (push-constant, multi-view) + **CSM
-direcional (2 cascatas)**.
+✅ F5 sombras avançadas — CSM direcional (2 cascatas) + spot + **point-light
+cube shadows** (atlas de 6 faces) ·
+✅ F6 morph targets (blendshapes) ·
+✅ F7 (parcial) uv_transform + emissive_exposure_weight (corrige bug do emissivo).
 
-Resta: F5 point-light cube shadows + atlas de spots (habilitados pelo refactor),
-F6 morph targets, F7 campos restantes do StandardMaterial, F8 skybox/IBL,
-F9 multi-câmera/RTT, F10 HDR+pós-fx, F11 fechamento.
+Resta: F7 campos niche do StandardMaterial (parallax, clearcoat, anisotropy,
+lightmaps, transmission, alpha_to_coverage, ShadowFilteringMethod),
+F8 skybox/IBL, F9 multi-câmera/RTT, F10 HDR+pós-fx, F11 fechamento.
 
 ## O que já está coberto
 
