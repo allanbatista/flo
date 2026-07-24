@@ -1,21 +1,68 @@
 # Flo: Fast Bevy Renderers (Vulkan/ash + OpenGL/glow)
 
-Crate name: **`flo`**. Bevy plugin: **`FloPlugin`**.
+Crate name: **`flo`**. Plugins: **`FloRenderPlugin`** (drop-in) and **`FloPlugin`** (bootstrap for the examples).
 
-## Status
+## Drop-in usage (existing Bevy app)
 
-Installable as a path/git dependency. One example scene → two engines:
+Keep your `DefaultPlugins` configuration; only wgpu drawing is disabled:
+
+```rust
+use bevy::prelude::*;
+use bevy::render::{settings::WgpuSettings, RenderPlugin};
+use flo::FloRenderPlugin;
+
+App::new()
+    .add_plugins(DefaultPlugins.set(RenderPlugin {
+        render_creation: WgpuSettings { backends: None, ..default() }.into(),
+        ..default()
+    }))
+    .add_plugins(FloRenderPlugin::default())
+    .run();
+```
+
+Shaders are embedded in the binary — no files to ship. See `examples/drop_in.rs`
+and `examples/drop_in_egui.rs` (bevy_egui UI painted by flo).
+
+### Supported (parity with Bevy's StandardMaterial forward path)
+
+- `Mesh3d` + `StandardMaterial`: base color/metallic-roughness/normal/occlusion/emissive
+  textures, alpha modes (Opaque / Mask / Blend with back-to-front sort), unlit,
+  `double_sided` / `cull_mode`, vertex colors
+- Lights: directional / point / spot (up to 16), `GlobalAmbientLight`, ACES-fitted tonemap,
+  `Exposure`, reverse-Z depth like Bevy
+- Directional shadow map (2048², PCF 3×3), `shadow_maps_enabled`,
+  `NotShadowCaster` / `NotShadowReceiver`
+- `Visibility` / `InheritedVisibility`, `ClearColor` / `ClearColorConfig`, active camera by `order`
+- CPU skinning (`SkinnedMesh`), `FloDynamicMesh` (per-frame geometry), `FloSurface` (color
+  override for meshes without `StandardMaterial`)
+- bevy_egui: add `EguiPlugin` normally; flo paints `EguiRenderOutput` on top of the scene
+
+Not drawn (warned once at runtime): `bevy_ui`/2D/sprites, custom WGSL materials,
+multiple cameras/windows, post-processing. Point/spot shadows and window resize are
+not implemented yet.
+
+### Performance
+
+`grapes_1000` (1000 textured instanced meshes, release, no vsync, same machine):
+
+| Renderer | FPS | Frame time |
+|----------|----:|-----------:|
+| Bevy wgpu (nativo) | ~450 | 2.22 ms |
+| **flo Vulkan** | **~780** | **1.26 ms** |
+| **flo OpenGL** | **~807** | **1.24 ms** |
+
+Static meshes are GPU-cached and drawn instanced, grouped by (mesh, material);
+per-frame data goes in a single UBO.
+
+## Example harness
+
+One example scene → two engines:
 
 | Env | Meaning |
 |-----|---------|
 | `BACKEND=flo` (default) | Flo plugin extracts Bevy `Mesh3d` / lights / camera → Vulkan or OpenGL |
 | `BACKEND=bevy` | Stock Bevy wgpu / PBR |
 | `FLO_BACKEND=auto\|vulkan\|opengl` | GPU API when `BACKEND=flo` (default auto → Vulkan if feature on) |
-
-| GPU (Flo) | Feature | Status |
-|-----------|---------|--------|
-| Vulkan (`ash`) | `vulkan` | Scene extract MVP (`triangle`, `cube`) |
-| OpenGL (`glow`) | `opengl` | Scene extract MVP (`triangle`, `cube`) |
 
 ```bash
 BACKEND=bevy cargo run --release --example cube
