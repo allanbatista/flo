@@ -118,6 +118,42 @@ impl Texture {
     }
 }
 
+/// Sampler matching a Bevy image's filter/wrap settings.
+pub fn create_sampler_from_desc(
+    device: &ash::Device,
+    desc: &crate::scene::texture_data::SamplerDesc,
+) -> Result<vk::Sampler, Box<dyn std::error::Error>> {
+    use crate::scene::texture_data::{WRAP_MIRROR, WRAP_REPEAT};
+    let filter = |linear: bool| {
+        if linear {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        }
+    };
+    let wrap = |w: u8| match w {
+        WRAP_REPEAT => vk::SamplerAddressMode::REPEAT,
+        WRAP_MIRROR => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+    };
+    let sampler_info = vk::SamplerCreateInfo::default()
+        .mag_filter(filter(desc.mag_linear))
+        .min_filter(filter(desc.min_linear))
+        .address_mode_u(wrap(desc.wrap_u))
+        .address_mode_v(wrap(desc.wrap_v))
+        .address_mode_w(wrap(desc.wrap_u))
+        .anisotropy_enable(false)
+        .border_color(vk::BorderColor::INT_OPAQUE_BLACK)
+        .unnormalized_coordinates(false)
+        .compare_enable(false)
+        .compare_op(vk::CompareOp::ALWAYS)
+        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .mip_lod_bias(0.0)
+        .min_lod(0.0)
+        .max_lod(0.0);
+    Ok(unsafe { device.create_sampler(&sampler_info, None)? })
+}
+
 pub fn create_texture_sampler(device: &ash::Device) -> Result<vk::Sampler, Box<dyn std::error::Error>> {
     let sampler_info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::LINEAR)

@@ -958,6 +958,27 @@ fn transform_mesh(
     (vertices, local_mesh.indices.clone())
 }
 
+fn sampler_from_image(img: &Image) -> crate::scene::texture_data::SamplerDesc {
+    use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler};
+    use crate::scene::texture_data::{SamplerDesc, WRAP_CLAMP, WRAP_MIRROR, WRAP_REPEAT};
+    let d = match &img.sampler {
+        ImageSampler::Descriptor(d) => d.clone(),
+        // Bevy resolves Default via ImagePlugin (linear/clamp by default).
+        ImageSampler::Default => return SamplerDesc::default(),
+    };
+    let wrap = |m: ImageAddressMode| match m {
+        ImageAddressMode::Repeat => WRAP_REPEAT,
+        ImageAddressMode::MirrorRepeat => WRAP_MIRROR,
+        _ => WRAP_CLAMP,
+    };
+    SamplerDesc {
+        mag_linear: matches!(d.mag_filter, ImageFilterMode::Linear),
+        min_linear: matches!(d.min_filter, ImageFilterMode::Linear),
+        wrap_u: wrap(d.address_mode_u),
+        wrap_v: wrap(d.address_mode_v),
+    }
+}
+
 fn image_to_texture(img: &Image, srgb: bool) -> Option<TextureData> {
     let data = img.data.as_ref()?;
     let w = img.texture_descriptor.size.width;
@@ -984,11 +1005,13 @@ fn image_to_texture(img: &Image, srgb: bool) -> Option<TextureData> {
             }
         }
     };
-    Some(if srgb {
+    let mut tex = if srgb {
         TextureData::new(rgba, w, h)
     } else {
         TextureData::new_linear(rgba, w, h)
-    })
+    };
+    tex.sampler = sampler_from_image(img);
+    Some(tex)
 }
 
 fn transform_vertex(v: &Vertex, model: Mat4) -> (Vec3, Vec3) {
@@ -1701,7 +1724,8 @@ struct VulkanScene {
     dyn_index_bufs: Vec<StreamBuf>,
     sampler: vk::Sampler,
     default_textures: [Texture; 5],
-    tex_cache: HashMap<AssetId<Image>, Texture>,
+    tex_cache: HashMap<AssetId<Image>, (Texture, vk::Sampler)>,
+    sampler_cache: HashMap<crate::scene::texture_data::SamplerDesc, vk::Sampler>,
     set_cache: HashMap<[Option<AssetId<Image>>; 5], vk::DescriptorSet>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, VulkanGpuMesh>,
     /// Lazily created when bevy_egui output shows up.
@@ -1952,6 +1976,7 @@ impl VulkanScene {
             sampler,
             default_textures,
             tex_cache: HashMap::new(),
+            sampler_cache: HashMap::new(),
             set_cache: HashMap::new(),
             gpu_mesh_cache: HashMap::new(),
             egui: None,
@@ -2021,6 +2046,22 @@ impl VulkanScene {
         let Some(data) = image_to_texture(img, srgb) else {
             return;
         };
+        let sampler = match self.sampler_cache.get(&data.sampler) {
+            Some(&s) => s,
+            None => match super::vulkan::texture::create_sampler_from_desc(
+                &self.core.device,
+                &data.sampler,
+            ) {
+                Ok(s) => {
+                    self.sampler_cache.insert(data.sampler, s);
+                    s
+                }
+                Err(e) => {
+                    eprintln!("flo: sampler {id:?}: {e}");
+                    self.sampler
+                }
+            },
+        };
         match Texture::create(
             &self.core.instance,
             &self.core.device,
@@ -2030,7 +2071,7 @@ impl VulkanScene {
             &data,
         ) {
             Ok(tex) => {
-                self.tex_cache.insert(id, tex);
+                self.tex_cache.insert(id, (tex, sampler));
             }
             Err(e) => eprintln!("flo: texture upload {id:?}: {e}"),
         }
@@ -2057,10 +2098,10 @@ impl VulkanScene {
         };
         let set = sets[0];
         for (b, id) in key.iter().enumerate() {
-            let view = id
-                .and_then(|i| self.tex_cache.get(&i).map(|t| t.view))
-                .unwrap_or(self.default_textures[b].view);
-            update_descriptor_sets_texture(&self.core.device, set, view, self.sampler, b as u32);
+            let (view, sampler) = id
+                .and_then(|i| self.tex_cache.get(&i).map(|(t, s)| (t.view, *s)))
+                .unwrap_or((self.default_textures[b].view, self.sampler));
+            update_descriptor_sets_texture(&self.core.device, set, view, sampler, b as u32);
         }
         self.set_cache.insert(key, set);
         set

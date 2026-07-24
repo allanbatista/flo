@@ -81,12 +81,20 @@ pub unsafe fn upload_rgba_texture(
     gl: &glow::Context,
     data: &TextureData,
 ) -> Result<glow::Texture, Box<dyn std::error::Error>> {
+    use crate::scene::texture_data::{WRAP_MIRROR, WRAP_REPEAT};
+    let filter = |linear: bool| if linear { glow::LINEAR } else { glow::NEAREST } as i32;
+    let wrap = |w: u8| match w {
+        WRAP_REPEAT => glow::REPEAT,
+        WRAP_MIRROR => glow::MIRRORED_REPEAT,
+        _ => glow::CLAMP_TO_EDGE,
+    } as i32;
+    let s = data.sampler;
     let tex = gl.create_texture().map_err(|e| format!("tex: {e}"))?;
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter(s.min_linear));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter(s.mag_linear));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap(s.wrap_u));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap(s.wrap_v));
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
     // sRGB base color vs linear data maps (MR/normal/AO)
     let internal = if data.srgb {
