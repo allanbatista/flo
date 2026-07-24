@@ -105,6 +105,16 @@ impl GlContext {
         Arc::clone(&self.gl)
     }
 
+    /// Swap interval: 1 = vsync (cap to refresh), 0 = uncapped.
+    pub fn set_vsync(&self, vsync: bool) {
+        let interval = if vsync {
+            SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap())
+        } else {
+            SwapInterval::DontWait
+        };
+        let _ = self.surface.set_swap_interval(&self.context, interval);
+    }
+
     pub fn make_current(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.context.is_current() {
             return Ok(());

@@ -118,34 +118,38 @@ pub fn create_swapchain(
     swapchain_loader: &khr::swapchain::Device,
     indices: &QueueFamilyIndices,
     preferred_extent: vk::Extent2D,
+    vsync: bool,
 ) -> Result<(vk::SwapchainKHR, Vec<vk::Image>, vk::Format, vk::Extent2D), Box<dyn std::error::Error>> {
     let capabilities = unsafe {
         surface_loader.get_physical_device_surface_capabilities(physical_device, surface)?
     };
-    
+
     let formats = unsafe {
         surface_loader.get_physical_device_surface_formats(physical_device, surface)?
     };
-    
+
     let present_modes = unsafe {
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)?
     };
-    
+
     let surface_format = formats
         .iter()
         .find(|f| f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
         .unwrap_or(&formats[0]);
-    
-    // Try to use MAILBOX (triple buffering) for best performance without tearing
-    // Falls back to IMMEDIATE (no v-sync) if MAILBOX not available
-    // Falls back to FIFO (v-sync) as last resort since it's always available
-    let present_mode = present_modes
-        .iter()
-        .find(|&&mode| mode == vk::PresentModeKHR::MAILBOX)
-        .or_else(|| present_modes.iter().find(|&&mode| mode == vk::PresentModeKHR::IMMEDIATE))
-        .unwrap_or(&vk::PresentModeKHR::FIFO);
-    
-    println!("Selected present mode: {:?}", present_mode);
+
+    // vsync → FIFO (always available). Otherwise MAILBOX (tear-free triple
+    // buffer) → IMMEDIATE (no vsync) → FIFO. Matches the window's present_mode.
+    let has = |m: vk::PresentModeKHR| present_modes.contains(&m);
+    let present_mode = if vsync {
+        vk::PresentModeKHR::FIFO
+    } else if has(vk::PresentModeKHR::MAILBOX) {
+        vk::PresentModeKHR::MAILBOX
+    } else if has(vk::PresentModeKHR::IMMEDIATE) {
+        vk::PresentModeKHR::IMMEDIATE
+    } else {
+        vk::PresentModeKHR::FIFO
+    };
+    let present_mode = &present_mode;
 
     // UINT32_MAX means the surface size is not fixed; the app must choose (common on X11).
     // Using it as-is requests a ~4B×4B swapchain and fails with ERROR_OUT_OF_HOST_MEMORY.
@@ -868,6 +872,8 @@ pub struct VulkanCore {
     pub render_finished_semaphores: Vec<vk::Semaphore>,
     pub in_flight_fences: Vec<vk::Fence>,
     pub current_frame: usize,
+    /// Current present mode requests vsync; recreated when the window changes it.
+    pub vsync: bool,
     pub start_time: Instant,
     pub queue_family_indices: QueueFamilyIndices,
 }
@@ -952,6 +958,7 @@ impl VulkanCore {
                 &swapchain_loader,
                 &indices,
                 preferred_extent,
+                false, // start uncapped; recreated if the window requests vsync
             )?;
         let swapchain_image_views = create_image_views(&device, &swapchain_images, swapchain_format)?;
         
@@ -1001,6 +1008,7 @@ impl VulkanCore {
             render_finished_semaphores,
             in_flight_fences,
             current_frame: 0,
+            vsync: false,
             start_time: Instant::now(),
             queue_family_indices: indices,
         })
@@ -1039,6 +1047,7 @@ impl VulkanCore {
             &self.swapchain_loader,
             &self.queue_family_indices,
             preferred_extent,
+            self.vsync,
         )?;
         self.swapchain = swapchain;
         self.swapchain_format = format;

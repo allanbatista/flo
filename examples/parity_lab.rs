@@ -23,25 +23,49 @@ fn scene_name() -> String {
 
 fn main() {
     let bevy_native = std::env::var("BACKEND").is_ok_and(|b| b == "bevy");
+    // FPS scenes run uncapped so culling/perf differences are measurable.
+    let window = if std::env::var("FPS").is_ok_and(|v| v == "1") {
+        Window {
+            present_mode: bevy::window::PresentMode::AutoNoVsync,
+            ..default()
+        }
+    } else {
+        Window::default()
+    };
+    let window_plugin = WindowPlugin {
+        primary_window: Some(window),
+        ..default()
+    };
     let mut app = App::new();
     if bevy_native {
-        app.add_plugins(DefaultPlugins);
+        app.add_plugins(DefaultPlugins.set(window_plugin));
     } else {
-        app.add_plugins(DefaultPlugins.set(RenderPlugin {
-            render_creation: WgpuSettings {
-                backends: None,
-                ..default()
-            }
-            .into(),
-            ..default()
-        }))
+        app.add_plugins(
+            DefaultPlugins
+                .set(RenderPlugin {
+                    render_creation: WgpuSettings {
+                        backends: None,
+                        ..default()
+                    }
+                    .into(),
+                    ..default()
+                })
+                .set(window_plugin),
+        )
         .add_plugins(FloRenderPlugin::default());
     }
     app.add_systems(Startup, setup);
     if scene_name() == "mutate" {
         app.add_systems(Update, mutate_once);
     }
+    if std::env::var("FPS").is_ok_and(|v| v == "1") {
+        app.add_systems(Update, log_fps);
+    }
     app.run();
+}
+
+fn log_fps(mut logger: Local<flo::fps_logger::FpsLogger>, time: Res<Time>) {
+    logger.update(&time);
 }
 
 /// Handles + one-shot guard for the `mutate` scene.
@@ -237,6 +261,50 @@ fn setup(
     ground(&mut commands, &mut meshes, &mut materials);
 
     match scene.as_str() {
+        "layers" => {
+            // Two boxes; camera (layer 0) sees only the left one on layer 0.
+            use bevy::camera::visibility::RenderLayers;
+            let cube = meshes.add(Cuboid::default());
+            commands.spawn((
+                Mesh3d(cube.clone()),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.85, 0.3, 0.2),
+                    ..default()
+                })),
+                Transform::from_xyz(-1.5, 0.6, 0.0),
+                RenderLayers::layer(0),
+            ));
+            commands.spawn((
+                Mesh3d(cube),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.2, 0.4, 0.85),
+                    ..default()
+                })),
+                Transform::from_xyz(1.5, 0.6, 0.0),
+                // Layer 1: not visible to a default (layer 0) camera.
+                RenderLayers::layer(1),
+            ));
+        }
+        "culling" => {
+            // A grid of UNIQUE meshes (distinct draw calls, no instancing) so
+            // frustum culling removes real work. Most are off-screen; the FPS
+            // test (FLO=1) compares against FLO_DISABLE_CULLING=1.
+            let mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.7, 0.5, 0.3),
+                ..default()
+            });
+            for gx in -16i32..16 {
+                for gz in -16i32..16 {
+                    // Slightly different size → a distinct Mesh asset each.
+                    let s = 0.9 + (gx.rem_euclid(5) + gz.rem_euclid(5)) as f32 * 0.01;
+                    commands.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(s, s, s))),
+                        MeshMaterial3d(mat.clone()),
+                        Transform::from_xyz(gx as f32 * 1.5, 0.5, gz as f32 * 1.5),
+                    ));
+                }
+            }
+        }
         "mutate" => {
             // Solid-red 4×4 texture, mutated to green at runtime. MAIN_WORLD
             // keeps CPU data so the Bevy reference can mutate it too.

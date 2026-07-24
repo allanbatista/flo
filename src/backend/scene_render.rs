@@ -201,8 +201,13 @@ pub struct ResolvedMat {
 }
 
 pub enum GroupSource {
-    /// Instanced draw of a GPU-cached mesh.
-    Static { mesh: AssetId<Mesh>, models: Vec<Mat4> },
+    /// Instanced draw of a GPU-cached mesh. `visible[i]` = instance i is in the
+    /// camera frustum (drawn in the main pass); shadow passes draw all of them.
+    Static {
+        mesh: AssetId<Mesh>,
+        models: Vec<Mat4>,
+        visible: Vec<bool>,
+    },
     /// CPU-built world-space geometry (skinned / FloDynamicMesh), model = I.
     Dynamic { vertices: Vec<Vertex>, indices: Vec<u32> },
 }
@@ -218,6 +223,8 @@ pub struct ExtractedFrame {
     pub clear_color: [f32; 4],
     /// Physical window size this frame (drives swapchain/viewport resize).
     pub viewport: (u32, u32),
+    /// Window present mode requests vsync (Fifo/AutoVsync) vs uncapped.
+    pub vsync: bool,
     /// Run the directional shadow pass this frame.
     pub has_shadow: bool,
     /// Run the spot shadow pass this frame.
@@ -570,6 +577,7 @@ pub fn flo_render_scene(
             Option<&bevy::pbr::DistanceFog>,
             Option<&bevy::light::AmbientLight>,
             Option<&bevy::core_pipeline::tonemapping::Tonemapping>,
+            Option<&bevy::camera::visibility::RenderLayers>,
         ),
         With<Camera3d>,
     >,
@@ -583,6 +591,9 @@ pub fn flo_render_scene(
         Option<&SkinnedMesh>,
         Option<&NotShadowCaster>,
         Option<&NotShadowReceiver>,
+        Option<&bevy::camera::primitives::Aabb>,
+        Option<&bevy::camera::visibility::NoFrustumCulling>,
+        Option<&bevy::camera::visibility::RenderLayers>,
     )>,
     mesh_assets: Res<Assets<Mesh>>,
     materials: Res<Assets<StandardMaterial>>,
@@ -636,6 +647,12 @@ pub fn flo_render_scene(
         return; // minimized
     }
     let viewport = (window.physical_width(), window.physical_height());
+    let vsync = matches!(
+        window.present_mode,
+        bevy::window::PresentMode::AutoVsync
+            | bevy::window::PresentMode::Fifo
+            | bevy::window::PresentMode::FifoRelaxed
+    );
     let aspect = viewport.0 as f32 / viewport.1 as f32;
 
     // Active camera with the lowest order (Bevy draws ascending order).
@@ -650,12 +667,14 @@ pub fn flo_render_scene(
         .filter(|(cam, ..)| cam.is_active)
         .min_by_key(|(cam, ..)| cam.order);
 
-    let Some((camera, cam_tf, projection, exposure, fog, cam_ambient, tonemapping)) = active_cam
+    let Some((camera, cam_tf, projection, exposure, fog, cam_ambient, tonemapping, cam_layers)) =
+        active_cam
     else {
         renderer.render_extracted(&ExtractedFrame {
             frame: empty_frame(),
             clear_color: resolve_clear_color(None, clear_color.as_deref()),
             viewport,
+            vsync,
             has_shadow: false,
             has_spot_shadow: false,
             groups: Vec::new(),
@@ -759,9 +778,23 @@ pub fn flo_render_scene(
     let mut opaque_index: HashMap<GroupKey, usize> = HashMap::new();
     let mut blend: Vec<(f32, DrawGroup)> = Vec::new();
 
-    for (mesh3d, tf, vis, mat3d, flo_surf, dynamic, skinned, no_cast, no_recv) in mesh_q.iter() {
+    // Frustum culling (bypass with FLO_DISABLE_CULLING=1) and camera layers.
+    let cull_enabled = !std::env::var("FLO_DISABLE_CULLING").is_ok_and(|v| v == "1");
+    let planes = frustum_planes(view_proj, cam_pos, cam_forward, 0.05);
+    let default_layers = bevy::camera::visibility::RenderLayers::default();
+    let cam_layers = cam_layers.unwrap_or(&default_layers);
+
+    for (mesh3d, tf, vis, mat3d, flo_surf, dynamic, skinned, no_cast, no_recv, aabb, no_cull, layers) in
+        mesh_q.iter()
+    {
         if let Some(v) = vis {
             if !v.get() {
+                continue;
+            }
+        }
+        // RenderLayers: draw only if the entity shares a layer with the camera.
+        if let Some(l) = layers {
+            if !l.intersects(cam_layers) {
                 continue;
             }
         }
@@ -799,7 +832,22 @@ pub fn flo_render_scene(
         let is_dynamic = dynamic.is_some() || skinned.is_some();
         let is_blend = mat.alpha.is_transparent();
 
+        // In-frustum for the main pass? (shadow passes ignore this).
+        let in_frustum = !cull_enabled
+            || no_cull.is_some()
+            || match aabb {
+                Some(a) => {
+                    let (c, r) = world_sphere(a, model);
+                    sphere_in_frustum(&planes, c, r)
+                }
+                None => true, // no AABB → conservative, keep
+            };
+
         if is_dynamic {
+            // Dynamic geometry rebuilt each frame — skip when culled entirely.
+            if !in_frustum {
+                continue;
+            }
             let Some(local_mesh) = mesh_data_from_bevy(bevy_mesh) else {
                 continue;
             };
@@ -830,6 +878,7 @@ pub fn flo_render_scene(
         }
 
         if is_blend {
+            // Transparent objects aren't instanced; cull from main, keep for shadows.
             blend.push((
                 depth_key(cam_pos, cam_forward, tf.translation()),
                 DrawGroup {
@@ -838,6 +887,7 @@ pub fn flo_render_scene(
                     source: GroupSource::Static {
                         mesh: id,
                         models: vec![model],
+                        visible: vec![in_frustum],
                     },
                 },
             ));
@@ -845,8 +895,12 @@ pub fn flo_render_scene(
             let key = GroupKey::new(id, topology, &mat);
             match opaque_index.get(&key) {
                 Some(&i) => {
-                    if let GroupSource::Static { models, .. } = &mut opaque[i].source {
+                    if let GroupSource::Static {
+                        models, visible, ..
+                    } = &mut opaque[i].source
+                    {
                         models.push(model);
+                        visible.push(in_frustum);
                     }
                 }
                 None => {
@@ -857,6 +911,7 @@ pub fn flo_render_scene(
                         source: GroupSource::Static {
                             mesh: id,
                             models: vec![model],
+                            visible: vec![in_frustum],
                         },
                     });
                 }
@@ -873,6 +928,7 @@ pub fn flo_render_scene(
         frame,
         clear_color: resolve_clear_color(Some(camera), clear_color.as_deref()),
         viewport,
+        vsync,
         has_shadow: shadow.is_some(),
         has_spot_shadow: spot_shadow.is_some(),
         groups,
@@ -883,6 +939,51 @@ pub fn flo_render_scene(
 
 fn depth_key(cam_pos: Vec3, cam_forward: Vec3, pos: Vec3) -> f32 {
     (pos - cam_pos).dot(cam_forward)
+}
+
+/// The 5 culling planes (4 sides + near) as `(normal, d)` with inward normals,
+/// in world space. Side planes come from `view_proj` (Gribb-Hartmann, valid for
+/// reverse-Z since they only involve x/y clip); the near plane is built from the
+/// camera. Far is omitted (Bevy uses infinite projections).
+fn frustum_planes(view_proj: Mat4, cam_pos: Vec3, cam_fwd: Vec3, near: f32) -> [Vec4; 5] {
+    let row = |i: usize| {
+        Vec4::new(
+            view_proj.x_axis[i],
+            view_proj.y_axis[i],
+            view_proj.z_axis[i],
+            view_proj.w_axis[i],
+        )
+    };
+    let (r0, r1, r3) = (row(0), row(1), row(3));
+    let norm = |p: Vec4| p / p.truncate().length().max(1e-6);
+    let n = cam_fwd.normalize_or_zero();
+    let near_plane = Vec4::new(n.x, n.y, n.z, -n.dot(cam_pos + n * near));
+    [
+        norm(r3 + r0), // left
+        norm(r3 - r0), // right
+        norm(r3 + r1), // bottom
+        norm(r3 - r1), // top
+        near_plane,
+    ]
+}
+
+/// World bounding sphere of a mesh AABB under `model`.
+fn world_sphere(aabb: &bevy::camera::primitives::Aabb, model: Mat4) -> (Vec3, f32) {
+    let center = model.transform_point3(Vec3::from(aabb.center));
+    let m3 = Mat3::from_mat4(model);
+    let scale = m3
+        .x_axis
+        .length()
+        .max(m3.y_axis.length())
+        .max(m3.z_axis.length());
+    let radius = Vec3::from(aabb.half_extents).length() * scale;
+    (center, radius)
+}
+
+fn sphere_in_frustum(planes: &[Vec4; 5], center: Vec3, radius: f32) -> bool {
+    planes
+        .iter()
+        .all(|p| p.truncate().dot(center) + p.w >= -radius)
 }
 
 fn empty_frame() -> FrameData {
@@ -1424,23 +1525,54 @@ fn mesh_data_from_bevy(mesh: &Mesh) -> Option<MeshData> {
     MeshData::from_bevy_mesh(mesh)
 }
 
-/// Flatten instance model matrices for all groups; returns per-group
-/// (first_instance_offset_in_matrices, count). Dynamic groups use slot 0
-/// (identity).
-fn build_instance_data(groups: &[DrawGroup]) -> (Vec<[[f32; 4]; 4]>, Vec<(u32, u32)>) {
-    let mut data: Vec<[[f32; 4]; 4]> = vec![Mat4::IDENTITY.to_cols_array_2d()];
-    let mut spans = Vec::with_capacity(groups.len());
+/// Flatten instance model matrices for all groups, visible-first. Returns the
+/// matrix buffer plus, per group, the `main` span (in-frustum instances only)
+/// and the `shadow` span (all instances). Dynamic groups use slot 0 (identity).
+struct InstanceData {
+    matrices: Vec<[[f32; 4]; 4]>,
+    /// (first, count) into `matrices` for the main pass (visible only)
+    main: Vec<(u32, u32)>,
+    /// (first, count) for shadow passes (all instances)
+    shadow: Vec<(u32, u32)>,
+}
+
+fn build_instance_data(groups: &[DrawGroup]) -> InstanceData {
+    let mut matrices: Vec<[[f32; 4]; 4]> = vec![Mat4::IDENTITY.to_cols_array_2d()];
+    let mut main = Vec::with_capacity(groups.len());
+    let mut shadow = Vec::with_capacity(groups.len());
     for g in groups {
         match &g.source {
-            GroupSource::Static { models, .. } => {
-                let first = data.len() as u32;
-                data.extend(models.iter().map(|m| m.to_cols_array_2d()));
-                spans.push((first, models.len() as u32));
+            GroupSource::Static {
+                models, visible, ..
+            } => {
+                let first = matrices.len() as u32;
+                // Visible instances first, then culled ones.
+                let mut n_visible = 0u32;
+                for (m, &v) in models.iter().zip(visible.iter()) {
+                    if v {
+                        matrices.push(m.to_cols_array_2d());
+                        n_visible += 1;
+                    }
+                }
+                for (m, &v) in models.iter().zip(visible.iter()) {
+                    if !v {
+                        matrices.push(m.to_cols_array_2d());
+                    }
+                }
+                main.push((first, n_visible));
+                shadow.push((first, models.len() as u32));
             }
-            GroupSource::Dynamic { .. } => spans.push((0, 1)),
+            GroupSource::Dynamic { .. } => {
+                main.push((0, 1));
+                shadow.push((0, 1));
+            }
         }
     }
-    (data, spans)
+    InstanceData {
+        matrices,
+        main,
+        shadow,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2602,16 +2734,18 @@ impl VulkanScene {
     }
 
     fn draw(&mut self, frame: &ExtractedFrame, mesh_cache: &HashMap<AssetId<Mesh>, MeshData>) {
-        // Window resized: rebuild swapchain-sized resources.
+        // Window resized or present mode changed: rebuild swapchain resources.
         let want = vk::Extent2D {
             width: frame.viewport.0,
             height: frame.viewport.1,
         };
-        if want.width > 0
+        let size_changed = want.width > 0
             && want.height > 0
             && (want.width != self.core.swapchain_extent.width
-                || want.height != self.core.swapchain_extent.height)
-        {
+                || want.height != self.core.swapchain_extent.height);
+        let vsync_changed = frame.vsync != self.core.vsync;
+        if size_changed || vsync_changed {
+            self.core.vsync = frame.vsync;
             if let Err(e) = self
                 .core
                 .recreate_swapchain(want)
@@ -2665,8 +2799,9 @@ impl VulkanScene {
         );
 
         // Per-slot uploads (safe: begin_frame waited on this slot's fence).
-        let (instances, spans) = build_instance_data(&frame.groups);
-        let inst_bytes: &[u8] = bytemuck::cast_slice(&instances);
+        let inst = build_instance_data(&frame.groups);
+        let spans = &inst.main;
+        let inst_bytes: &[u8] = bytemuck::cast_slice(&inst.matrices);
         if let Err(e) = self.instance_bufs[slot].ensure(&self.core, inst_bytes.len() as u64) {
             eprintln!("flo vulkan instance buffer: {e}");
             return;
@@ -2778,7 +2913,7 @@ impl VulkanScene {
                     self.dyn_vertex_bufs[slot].buffer,
                     self.dyn_index_bufs[slot].buffer,
                     self.instance_bufs[slot].buffer,
-                    &spans,
+                    &inst.shadow,
                     &dyn_spans,
                 );
             }
@@ -2793,7 +2928,7 @@ impl VulkanScene {
                     self.dyn_vertex_bufs[slot].buffer,
                     self.dyn_index_bufs[slot].buffer,
                     self.instance_bufs[slot].buffer,
-                    &spans,
+                    &inst.shadow,
                     &dyn_spans,
                 );
             }
@@ -3146,6 +3281,8 @@ struct OpenGlScene {
     dyn_ebo: glow::Buffer,
     width: u32,
     height: u32,
+    /// Current swap interval (start uncapped, matching context init).
+    vsync: bool,
     /// Device advertises S3TC/BPTC/RGTC compressed texture support.
     compressed_ok: bool,
     warned_fmt: std::collections::HashSet<String>,
@@ -3489,6 +3626,7 @@ impl OpenGlScene {
             dyn_ebo,
             width: width.max(1),
             height: height.max(1),
+            vsync: false,
             compressed_ok,
             warned_fmt: std::collections::HashSet::new(),
             tex_cache: HashMap::new(),
@@ -3623,6 +3761,10 @@ impl OpenGlScene {
             eprintln!("flo opengl make_current: {e}");
             return;
         }
+        if frame.vsync != self.vsync {
+            self.ctx.set_vsync(frame.vsync);
+            self.vsync = frame.vsync;
+        }
         if frame.viewport.0 > 0
             && frame.viewport.1 > 0
             && frame.viewport != (self.width, self.height)
@@ -3655,7 +3797,8 @@ impl OpenGlScene {
             }
         }
 
-        let (instances, spans) = build_instance_data(&frame.groups);
+        let inst = build_instance_data(&frame.groups);
+        let spans = &inst.main;
 
         let gl = &self.ctx.gl;
         unsafe {
@@ -3663,12 +3806,18 @@ impl OpenGlScene {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&instances),
+                bytemuck::cast_slice(&inst.matrices),
                 glow::DYNAMIC_DRAW,
             );
 
             if frame.has_shadow {
-                gl_record_shadow_pass(self, self.shadow_fbo, frame, frame.frame.light_space, &spans);
+                gl_record_shadow_pass(
+                    self,
+                    self.shadow_fbo,
+                    frame,
+                    frame.frame.light_space,
+                    &inst.shadow,
+                );
             }
             if frame.has_spot_shadow {
                 gl_record_shadow_pass(
@@ -3676,7 +3825,7 @@ impl OpenGlScene {
                     self.shadow_spot_fbo,
                     frame,
                     frame.frame.spot_light_space,
-                    &spans,
+                    &inst.shadow,
                 );
             }
             if frame.has_shadow || frame.has_spot_shadow {
