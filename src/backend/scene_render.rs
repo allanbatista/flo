@@ -363,6 +363,19 @@ impl FloSceneRenderer {
         }
     }
 
+    /// Drop cached GPU copies of modified/removed assets so they re-upload.
+    fn invalidate(&mut self, images: &[AssetId<Image>], meshes: &[AssetId<Mesh>]) {
+        for m in meshes {
+            self.mesh_cache.remove(m);
+        }
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            SceneGpu::Vulkan(gpu) => gpu.invalidate(images, meshes),
+            #[cfg(feature = "opengl")]
+            SceneGpu::OpenGl(gpu) => gpu.invalidate(images, meshes),
+        }
+    }
+
     fn ensure_material_images(&mut self, mat: &ResolvedMat, images: &Assets<Image>) {
         // (id, srgb) — base/emissive are color data, the rest linear.
         let wanted = [
@@ -461,6 +474,14 @@ pub fn flo_diagnostics(
     }
 }
 
+/// Asset-change readers bundled so `flo_render_scene` stays within Bevy's
+/// 16-parameter system limit.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct AssetInval<'w, 's> {
+    images: MessageReader<'w, 's, AssetEvent<Image>>,
+    meshes: MessageReader<'w, 's, AssetEvent<Mesh>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn flo_render_scene(
     renderer: Option<NonSendMut<FloSceneRenderer>>,
@@ -503,10 +524,31 @@ pub fn flo_render_scene(
     clear_color: Option<Res<ClearColor>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     egui_q: Query<(&bevy_egui::EguiRenderOutput, &bevy_egui::EguiOutput)>,
+    mut asset_events: AssetInval,
 ) {
     let Some(mut renderer) = renderer else {
+        // Still drain events so a later-created renderer starts clean.
+        asset_events.images.clear();
+        asset_events.meshes.clear();
         return;
     };
+
+    // Assets changed since last frame → drop stale GPU copies so they re-upload.
+    let mut dirty_images: Vec<AssetId<Image>> = Vec::new();
+    for ev in asset_events.images.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = ev {
+            dirty_images.push(*id);
+        }
+    }
+    let mut dirty_meshes: Vec<AssetId<Mesh>> = Vec::new();
+    for ev in asset_events.meshes.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = ev {
+            dirty_meshes.push(*id);
+        }
+    }
+    if !dirty_images.is_empty() || !dirty_meshes.is_empty() {
+        renderer.invalidate(&dirty_images, &dirty_meshes);
+    }
 
     // bevy_egui output (host adds EguiPlugin; without it the query is empty).
     let egui_paint = egui_q
@@ -2332,6 +2374,51 @@ impl VulkanScene {
         }
     }
 
+    /// Destroy GPU copies of modified/removed assets. Invalidations are rare
+    /// (asset re-uploads), so a full idle wait is the simplest safe barrier.
+    // ponytail: device_wait_idle stalls; per-frame garbage queue if this ever
+    // runs every frame.
+    fn invalidate(&mut self, images: &[AssetId<Image>], meshes: &[AssetId<Mesh>]) {
+        if images.is_empty() && meshes.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = self.core.device.device_wait_idle();
+        }
+        for id in images {
+            if let Some((tex, _)) = self.tex_cache.remove(id) {
+                tex.destroy(&self.core.device);
+            }
+            // Drop material sets that referenced this texture; freeing returns
+            // them to the pool (FREE_DESCRIPTOR_SET) so it never exhausts.
+            let stale: Vec<[Option<AssetId<Image>>; 5]> = self
+                .set_cache
+                .keys()
+                .filter(|k| k.iter().any(|s| s.as_ref() == Some(id)))
+                .copied()
+                .collect();
+            for key in stale {
+                if let Some(set) = self.set_cache.remove(&key) {
+                    let _ = unsafe {
+                        self.core
+                            .device
+                            .free_descriptor_sets(self.descriptor_pool, &[set])
+                    };
+                }
+            }
+        }
+        for id in meshes {
+            if let Some(m) = self.gpu_mesh_cache.remove(id) {
+                unsafe {
+                    self.core.device.destroy_buffer(m.vertex_buffer, None);
+                    self.core.device.free_memory(m.vertex_memory, None);
+                    self.core.device.destroy_buffer(m.index_buffer, None);
+                    self.core.device.free_memory(m.index_memory, None);
+                }
+            }
+        }
+    }
+
     fn descriptor_for_material(&mut self, mat: &ResolvedMat) -> vk::DescriptorSet {
         let key = [
             mat.base_id,
@@ -3227,6 +3314,29 @@ impl OpenGlScene {
             default_textures,
             egui_painter: None,
         })
+    }
+
+    /// Delete GPU copies of modified/removed assets (single context: no fence).
+    fn invalidate(&mut self, images: &[AssetId<Image>], meshes: &[AssetId<Mesh>]) {
+        if images.is_empty() && meshes.is_empty() {
+            return;
+        }
+        if self.ctx.make_current().is_err() {
+            return;
+        }
+        let gl = &self.ctx.gl;
+        unsafe {
+            for id in images {
+                if let Some(tex) = self.tex_cache.remove(id) {
+                    gl.delete_texture(tex);
+                }
+            }
+            for id in meshes {
+                if let Some(m) = self.gpu_mesh_cache.remove(id) {
+                    gl.delete_vertex_array(m.vao);
+                }
+            }
+        }
     }
 
     fn ensure_gpu_mesh(&mut self, id: AssetId<Mesh>, cpu: &MeshData) {

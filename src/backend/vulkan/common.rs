@@ -1217,10 +1217,13 @@ pub fn create_descriptor_pool(
     max_sets: u32,
     pool_sizes: &[vk::DescriptorPoolSize],
 ) -> Result<vk::DescriptorPool, Box<dyn std::error::Error>> {
+    // FREE_DESCRIPTOR_SET lets us reclaim material sets when a texture is
+    // invalidated (asset re-upload); harmless for the never-freed frame sets.
     let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
         .pool_sizes(pool_sizes)
         .max_sets(max_sets);
-    
+
     let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
     Ok(descriptor_pool)
 }

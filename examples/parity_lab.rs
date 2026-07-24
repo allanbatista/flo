@@ -37,7 +37,54 @@ fn main() {
         }))
         .add_plugins(FloRenderPlugin::default());
     }
-    app.add_systems(Startup, setup).run();
+    app.add_systems(Startup, setup);
+    if scene_name() == "mutate" {
+        app.add_systems(Update, mutate_once);
+    }
+    app.run();
+}
+
+/// Handles + one-shot guard for the `mutate` scene.
+#[derive(Resource)]
+struct Mutable {
+    image: Handle<Image>,
+    mesh: Handle<Mesh>,
+    done: bool,
+    tick: u64,
+}
+
+/// Once, ~2 s in, recolor the texture and reshape the mesh. Both trigger
+/// AssetEvent::Modified; flo must re-upload or the t=8 s capture goes stale.
+fn mutate_once(
+    time: Res<Time>,
+    mut mutable: Option<ResMut<Mutable>>,
+    mut images: ResMut<Assets<Image>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Some(m) = mutable.as_mut() else { return };
+    // MUTATE_LOOP=1: keep mutating every ~0.3 s (VRAM-leak stress test).
+    let looping = std::env::var("MUTATE_LOOP").is_ok_and(|v| v == "1");
+    if looping {
+        if (time.elapsed_secs() * 3.0) as u64 == m.tick {
+            return;
+        }
+        m.tick = (time.elapsed_secs() * 3.0) as u64;
+    } else if m.done || time.elapsed_secs() < 2.0 {
+        return;
+    }
+    if let Some(mut img) = images.get_mut(&m.image) {
+        // Repaint every texel green (was red).
+        if let Some(data) = img.data.as_mut() {
+            for px in data.chunks_exact_mut(4) {
+                px.copy_from_slice(&[40, 200, 60, 255]);
+            }
+        }
+    }
+    if let Some(mut mesh) = meshes.get_mut(&m.mesh) {
+        // Replace with a taller box (visibly different silhouette).
+        *mesh = Cuboid::new(1.0, 2.4, 1.0).mesh().into();
+    }
+    m.done = true;
 }
 
 /// Shared camera + key light, so every scene frames the same way.
@@ -172,6 +219,36 @@ fn setup(
     ground(&mut commands, &mut meshes, &mut materials);
 
     match scene.as_str() {
+        "mutate" => {
+            // Solid-red 4×4 texture, mutated to green at runtime. MAIN_WORLD
+            // keeps CPU data so the Bevy reference can mutate it too.
+            let img = images.add(Image::new(
+                Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                vec![220, 40, 40, 255].repeat(16),
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::default(),
+            ));
+            let mesh = meshes.add(Cuboid::default());
+            commands.spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color_texture: Some(img.clone()),
+                    ..default()
+                })),
+                Transform::from_xyz(0.0, 0.6, 0.0),
+            ));
+            commands.insert_resource(Mutable {
+                image: img,
+                mesh,
+                done: false,
+                tick: 0,
+            });
+        }
         "textures" => {
             let cube = meshes.add(Cuboid::default());
             let texs = [
