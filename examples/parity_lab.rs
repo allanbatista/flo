@@ -261,6 +261,21 @@ fn setup(
     ground(&mut commands, &mut meshes, &mut materials);
 
     match scene.as_str() {
+        "shadow_csm" => {
+            // Objects near and far to exercise both CSM cascades.
+            let cube = meshes.add(Cuboid::new(1.0, 2.0, 1.0));
+            let mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.8, 0.4, 0.3),
+                ..default()
+            });
+            for i in 0..6 {
+                commands.spawn((
+                    Mesh3d(cube.clone()),
+                    MeshMaterial3d(mat.clone()),
+                    Transform::from_xyz(-1.0, 1.0, -(i as f32) * 4.0),
+                ));
+            }
+        }
         "layers" => {
             // Two boxes; camera (layer 0) sees only the left one on layer 0.
             use bevy::camera::visibility::RenderLayers;

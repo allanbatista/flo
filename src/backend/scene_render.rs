@@ -38,7 +38,11 @@ const SCENE_VERT_SPV: &[u8] = include_bytes!("../../shaders/scene.vert.spv");
 #[cfg(feature = "vulkan")]
 const SCENE_FRAG_SPV: &[u8] = include_bytes!("../../shaders/scene.frag.spv");
 #[cfg(feature = "vulkan")]
+const SHADOW_VERT_SPV: &[u8] = include_bytes!("../../shaders/shadow.vert.spv");
+#[cfg(feature = "vulkan")]
 const SHADOW_FRAG_SPV: &[u8] = include_bytes!("../../shaders/shadow.frag.spv");
+#[cfg(feature = "opengl")]
+const GL_SHADOW_VERT: &str = include_str!("../../shaders/opengl/shadow.vert");
 #[cfg(feature = "opengl")]
 const GL_SCENE_VERT: &str = include_str!("../../shaders/opengl/scene.vert");
 #[cfg(feature = "opengl")]
@@ -69,6 +73,8 @@ pub struct GpuLight {
 pub struct FrameData {
     pub view_proj: [[f32; 4]; 4],
     pub light_space: [[f32; 4]; 4],
+    /// Directional CSM far cascade (near cascade is `light_space`).
+    pub light_space_far: [[f32; 4]; 4],
     pub spot_light_space: [[f32; 4]; 4],
     /// xyz camera position, w = light count
     pub view_pos: [f32; 4],
@@ -84,6 +90,8 @@ pub struct FrameData {
     pub fog_dir_color: [f32; 4],
     /// x = tonemap mode, y = LUT dims (48/32/64)
     pub tonemap: [f32; 4],
+    /// x = CSM split (view distance near→far), y = cascade count
+    pub csm: [f32; 4],
     pub lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -751,10 +759,16 @@ pub fn flo_render_scene(
         s.map(|s| s.light_space.to_cols_array_2d())
             .unwrap_or_else(|| Mat4::IDENTITY.to_cols_array_2d())
     };
+    let far_mat = |s: &Option<ShadowInfo>| {
+        s.map(|s| s.light_space_far.to_cols_array_2d())
+            .unwrap_or_else(|| Mat4::IDENTITY.to_cols_array_2d())
+    };
+    let csm_split = shadow.map(|s| s.split).unwrap_or(f32::MAX);
     let (fog_color, fog_params, fog_inscatter, fog_dir_color) = extract_fog(fog);
     let frame = FrameData {
         view_proj: view_proj.to_cols_array_2d(),
         light_space: light_mat(&shadow),
+        light_space_far: far_mat(&shadow),
         spot_light_space: light_mat(&spot_shadow),
         view_pos: [cam_pos.x, cam_pos.y, cam_pos.z, n_lights as f32],
         ambient_exposure: [
@@ -770,6 +784,7 @@ pub fn flo_render_scene(
         fog_inscatter,
         fog_dir_color,
         tonemap: [tm_mode, lut_dims, 0.0, 0.0],
+        csm: [csm_split, 2.0, 0.0, 0.0],
         lights: gpu_lights,
     };
 
@@ -990,6 +1005,7 @@ fn empty_frame() -> FrameData {
     FrameData {
         view_proj: Mat4::IDENTITY.to_cols_array_2d(),
         light_space: Mat4::IDENTITY.to_cols_array_2d(),
+        light_space_far: Mat4::IDENTITY.to_cols_array_2d(),
         spot_light_space: Mat4::IDENTITY.to_cols_array_2d(),
         view_pos: [0.0; 4],
         ambient_exposure: [80.0, 80.0, 80.0, bevy_exposure_blender()],
@@ -1000,6 +1016,7 @@ fn empty_frame() -> FrameData {
         fog_inscatter: [0.0; 4],
         fog_dir_color: [0.0; 4],
         tonemap: [TONEMAP_TONY, 48.0, 0.0, 0.0],
+        csm: [f32::MAX, 2.0, 0.0, 0.0],
         lights: [GpuLight::zeroed(); MAX_LIGHTS],
     }
 }
@@ -1050,20 +1067,27 @@ fn resolve_clear_color(camera: Option<&Camera>, res: Option<&ClearColor>) -> [f3
 
 #[derive(Clone, Copy)]
 struct ShadowInfo {
+    /// Cascade 0 (near) light-space matrix; also the single matrix for spots.
     light_space: Mat4,
+    /// Cascade 1 (far) — directional CSM only (equals `light_space` otherwise).
+    light_space_far: Mat4,
+    /// View-space distance where cascade 0 hands off to cascade 1.
+    split: f32,
     /// NDC-depth bias subtracted from the reference depth.
     depth_bias: f32,
     /// World-space offset along the surface normal.
     normal_bias: f32,
 }
 
-/// Fit an orthographic light box around the camera frustum up to `max_dist`,
-/// snapped to shadow-map texels to avoid shimmer.
+/// Fit an orthographic light box around the slice `[d0, d1]` of the camera
+/// frustum, snapped to shadow-map texels to avoid shimmer. Returns the
+/// light-space matrix, its world texel size, and its NDC depth range.
 fn directional_light_space(
     light_tf: &GlobalTransform,
     cam_tf: &GlobalTransform,
     projection: Option<&Projection>,
-    max_dist: f32,
+    d0: f32,
+    d1: f32,
 ) -> (Mat4, f32, f32) {
     let (fov, aspect, near) = match projection {
         Some(Projection::Perspective(p)) => (p.fov, p.aspect_ratio, p.near),
@@ -1074,7 +1098,7 @@ fn directional_light_space(
     let r = cam_tf.right().as_vec3();
     let u = cam_tf.up().as_vec3();
     let mut corners = [Vec3::ZERO; 8];
-    for (i, d) in [near.max(0.01), max_dist].iter().enumerate() {
+    for (i, d) in [d0.max(near.max(0.01)), d1].iter().enumerate() {
         let hh = (fov * 0.5).tan() * d;
         let hw = hh * aspect;
         let c = cam_pos + f * *d;
@@ -1086,7 +1110,7 @@ fn directional_light_space(
     let centroid = corners.iter().sum::<Vec3>() / 8.0;
     let to_light = (-light_tf.forward().as_vec3()).normalize_or_zero();
     let up = if to_light.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-    let view = Mat4::look_at_rh(centroid + to_light * max_dist, centroid, up);
+    let view = Mat4::look_at_rh(centroid + to_light * d1, centroid, up);
 
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
@@ -1095,16 +1119,14 @@ fn directional_light_space(
         min = min.min(p);
         max = max.max(p);
     }
-    // Texel snap to stabilize edges while the camera moves.
     let texel = (max.x - min.x).max(max.y - min.y) / SHADOW_MAP_SIZE as f32;
     min.x = (min.x / texel).floor() * texel;
     min.y = (min.y / texel).floor() * texel;
     max.x = min.x + ((max.x - min.x) / texel).ceil() * texel;
     max.y = min.y + ((max.y - min.y) / texel).ceil() * texel;
 
-    // Looking down -Z: visible depth range is [-max.z_far, -min.z].
-    // Pull the near plane back so casters behind the frustum still cast.
-    let z_near = (-max.z - 2.0 * max_dist).min(-max.z);
+    // Pull the near plane back so casters behind the slice still cast.
+    let z_near = (-max.z - 2.0 * d1).min(-max.z);
     let z_far = -min.z + 1.0;
     let proj = Mat4::orthographic_rh(min.x, max.x, min.y, max.y, z_near, z_far);
     (proj * view, texel, z_far - z_near)
@@ -1146,10 +1168,18 @@ fn extract_lights(
             let max_dist = cascades
                 .and_then(|c| c.bounds.last().copied())
                 .unwrap_or(20.0);
-            let (light_space, texel_world, depth_range) =
-                directional_light_space(tf, cam_tf, projection, max_dist);
+            let near = 0.05;
+            // Two cascades: near cascade covers the closest ~25% for crisp
+            // contact shadows, far cascade the rest (fixes distance "melt").
+            let split = near + (max_dist - near) * 0.25;
+            let (near_space, texel_world, depth_range) =
+                directional_light_space(tf, cam_tf, projection, near, split);
+            let (far_space, _, _) =
+                directional_light_space(tf, cam_tf, projection, split, max_dist);
             shadow = Some(ShadowInfo {
-                light_space,
+                light_space: near_space,
+                light_space_far: far_space,
+                split,
                 // Bevy biases are world-space; NDC depth spans depth_range.
                 depth_bias: light.shadow_depth_bias.max(0.02) / depth_range.max(0.001),
                 normal_bias: light.shadow_normal_bias * texel_world,
@@ -1209,8 +1239,11 @@ fn extract_lights(
             let proj = Mat4::perspective_rh(fov, 1.0, 0.05, range);
             // Texel size at the far plane (worst case) drives the normal bias.
             let texel_far = 2.0 * (fov * 0.5).tan() * range / SHADOW_MAP_SIZE as f32;
+            let ls = proj * view;
             spot_shadow = Some(ShadowInfo {
-                light_space: proj * view,
+                light_space: ls,
+                light_space_far: ls, // spot has a single map (no cascades)
+                split: f32::MAX,
                 depth_bias: sl.shadow_depth_bias.max(0.02) / range,
                 // ponytail: far-plane texel over-biases up close; per-fragment
                 // texel sizing if peter-panning shows up.
@@ -1958,24 +1991,32 @@ struct VulkanShadow {
     framebuffer: vk::Framebuffer,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    ubos: Vec<StreamBuf>,
-    sets: Vec<vk::DescriptorSet>,
+    /// Atlas width in cascades (1 = single map, 2 = directional CSM).
+    cascades: u32,
+}
+
+/// Shadow-pass push constant (matches shaders/shadow.vert).
+#[cfg(feature = "vulkan")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowPush {
+    light_view_proj: [[f32; 4]; 4],
+    light_pos_invrange: [f32; 4],
 }
 
 #[cfg(feature = "vulkan")]
 impl VulkanShadow {
     fn new(
         core: &VulkanCore,
-        frame_set_layout: vk::DescriptorSetLayout,
-        material_set_layout: vk::DescriptorSetLayout,
-        descriptor_pool: vk::DescriptorPool,
+        cascades: u32,
         vertex_bindings: Vec<vk::VertexInputBindingDescription>,
         vertex_attrs: Vec<vk::VertexInputAttributeDescription>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let device = &core.device;
         let format = vk::Format::D32_SFLOAT;
+        // CSM cascades sit side by side in a wider atlas.
         let extent = vk::Extent2D {
-            width: SHADOW_MAP_SIZE,
+            width: SHADOW_MAP_SIZE * cascades,
             height: SHADOW_MAP_SIZE,
         };
 
@@ -2114,38 +2155,30 @@ impl VulkanShadow {
             end_single_time_commands(device, core.command_pool, core.graphics_queue, cb)?;
         }
 
-        // Same vertex shader/UBO as the scene; light matrix goes in view_proj.
+        // Dedicated depth-only shader: light matrix via push constant, no UBO
+        // or descriptor sets. Dynamic viewport lets one pipeline draw each
+        // cascade / spot / cube face into its atlas region.
+        let push = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .offset(0)
+            .size(std::mem::size_of::<ShadowPush>() as u32);
         let (pipeline, layout) = PipelineBuilder::from_bytes(
             device.clone(),
-            SCENE_VERT_SPV.to_vec(),
+            SHADOW_VERT_SPV.to_vec(),
             SHADOW_FRAG_SPV.to_vec(),
             extent,
             render_pass,
         )?
         .with_vertex_input(vertex_bindings, vertex_attrs)
-        .with_descriptor_sets(vec![frame_set_layout, material_set_layout])
+        .with_push_constants(vec![push])
         .with_depth_test(true)
         .with_depth_compare(vk::CompareOp::LESS)
         .with_cull_mode(vk::CullModeFlags::NONE)
         .with_color_attachment_count(0)
         .with_depth_bias(2.0, 2.5)
+        .with_dynamic_viewport()
         .with_topology(vk::PrimitiveTopology::TRIANGLE_LIST)
         .build()?;
-
-        let ubo_size = std::mem::size_of::<FrameData>() as u64;
-        let mut ubos = Vec::new();
-        let mut sets = Vec::new();
-        for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            let ubo = StreamBuf::new(core, ubo_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-            let set =
-                allocate_descriptor_sets(device, descriptor_pool, &[frame_set_layout])?[0];
-            update_descriptor_sets_uniform_buffer(device, set, ubo.buffer, ubo_size, 0);
-            // Bindings 1/2 are statically unused by the shadow pipeline but kept valid.
-            update_descriptor_sets_shadow(device, set, view, sampler, 1);
-            update_descriptor_sets_shadow(device, set, view, sampler, 2);
-            ubos.push(ubo);
-            sets.push(set);
-        }
 
         Ok(Self {
             render_pass,
@@ -2156,8 +2189,7 @@ impl VulkanShadow {
             framebuffer,
             pipeline,
             layout,
-            ubos,
-            sets,
+            cascades,
         })
     }
 }
@@ -2429,22 +2461,10 @@ impl VulkanScene {
             &pool_sizes,
         )?;
 
-        let shadow = VulkanShadow::new(
-            &core,
-            frame_set_layout,
-            material_set_layout,
-            descriptor_pool,
-            vertex_bindings.clone(),
-            vertex_attrs.clone(),
-        )?;
-        let shadow_spot = VulkanShadow::new(
-            &core,
-            frame_set_layout,
-            material_set_layout,
-            descriptor_pool,
-            vertex_bindings.clone(),
-            vertex_attrs.clone(),
-        )?;
+        // Directional map is a 2-cascade atlas; spot is a single map.
+        let shadow = VulkanShadow::new(&core, 2, vertex_bindings.clone(), vertex_attrs.clone())?;
+        let shadow_spot =
+            VulkanShadow::new(&core, 1, vertex_bindings.clone(), vertex_attrs.clone())?;
 
         let ubo_size = std::mem::size_of::<FrameData>() as u64;
         let mut frame_ubos = Vec::new();
@@ -2871,26 +2891,22 @@ impl VulkanScene {
         }
 
         self.frame_ubos[slot].upload(&self.core, bytemuck::bytes_of(&frame.frame));
-        // Shadow passes render with the light matrix as view_proj,
-        // y-flipped like the main Vulkan projection.
+        // Shadow matrices are pushed per cascade; y-flip like the Vulkan
+        // main projection so the map matches on-screen orientation.
         let flip_y = |m: [[f32; 4]; 4]| {
             let mut ls = Mat4::from_cols_array_2d(&m);
             ls.x_axis.y = -ls.x_axis.y;
             ls.y_axis.y = -ls.y_axis.y;
             ls.z_axis.y = -ls.z_axis.y;
             ls.w_axis.y = -ls.w_axis.y;
-            ls.to_cols_array_2d()
+            ls
         };
-        if frame.has_shadow {
-            let mut sframe = frame.frame;
-            sframe.view_proj = flip_y(frame.frame.light_space);
-            self.shadow.ubos[slot].upload(&self.core, bytemuck::bytes_of(&sframe));
-        }
-        if frame.has_spot_shadow {
-            let mut sframe = frame.frame;
-            sframe.view_proj = flip_y(frame.frame.spot_light_space);
-            self.shadow_spot.ubos[slot].upload(&self.core, bytemuck::bytes_of(&sframe));
-        }
+        // Directional: 2 CSM cascades side by side. Spot: 1 map.
+        let dir_cascades = [
+            flip_y(frame.frame.light_space),
+            flip_y(frame.frame.light_space_far),
+        ];
+        let spot_cascades = [flip_y(frame.frame.spot_light_space)];
 
         let cb = self.core.command_buffers[image_index as usize];
         let fb = self.targets.main_fbs[image_index as usize];
@@ -2906,9 +2922,9 @@ impl VulkanScene {
                 record_shadow_pass(
                     &self.core,
                     &self.shadow,
-                    slot,
                     cb,
                     frame,
+                    &dir_cascades,
                     &self.gpu_mesh_cache,
                     self.dyn_vertex_bufs[slot].buffer,
                     self.dyn_index_bufs[slot].buffer,
@@ -2921,9 +2937,9 @@ impl VulkanScene {
                 record_shadow_pass(
                     &self.core,
                     &self.shadow_spot,
-                    slot,
                     cb,
                     frame,
+                    &spot_cascades,
                     &self.gpu_mesh_cache,
                     self.dyn_vertex_bufs[slot].buffer,
                     self.dyn_index_bufs[slot].buffer,
@@ -3091,9 +3107,9 @@ impl VulkanScene {
 unsafe fn record_shadow_pass(
     core: &VulkanCore,
     shadow: &VulkanShadow,
-    slot: usize,
     cb: vk::CommandBuffer,
     frame: &ExtractedFrame,
+    cascades: &[Mat4],
     gpu_meshes: &HashMap<AssetId<Mesh>, VulkanGpuMesh>,
     dyn_vb: vk::Buffer,
     dyn_ib: vk::Buffer,
@@ -3101,6 +3117,7 @@ unsafe fn record_shadow_pass(
     spans: &[(u32, u32)],
     dyn_spans: &HashMap<usize, (u32, u32)>,
 ) {
+    let atlas_w = SHADOW_MAP_SIZE * shadow.cascades;
     let sp_clear = [vk::ClearValue {
         depth_stencil: vk::ClearDepthStencilValue {
             depth: 1.0,
@@ -3113,7 +3130,7 @@ unsafe fn record_shadow_pass(
         .render_area(vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D {
-                width: SHADOW_MAP_SIZE,
+                width: atlas_w,
                 height: SHADOW_MAP_SIZE,
             },
         })
@@ -3122,39 +3139,72 @@ unsafe fn record_shadow_pass(
         .cmd_begin_render_pass(cb, &sp_info, vk::SubpassContents::INLINE);
     core.device
         .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, shadow.pipeline);
-    core.device.cmd_bind_descriptor_sets(
-        cb,
-        vk::PipelineBindPoint::GRAPHICS,
-        shadow.layout,
-        0,
-        &[shadow.sets[slot]],
-        &[],
-    );
-    for (gi, g) in frame.groups.iter().enumerate() {
-        if !g.mat.cast_shadows || g.topology != DrawTopology::Triangles {
-            continue;
-        }
-        let (vb, ib, i_first, i_count) = match &g.source {
-            GroupSource::Static { mesh, .. } => {
-                let Some(gpu) = gpu_meshes.get(mesh) else {
-                    continue;
-                };
-                (gpu.vertex_buffer, gpu.index_buffer, 0u32, gpu.index_count)
-            }
-            GroupSource::Dynamic { .. } => {
-                let Some(&(first, count)) = dyn_spans.get(&gi) else {
-                    continue;
-                };
-                (dyn_vb, dyn_ib, first, count)
-            }
+
+    // Each cascade renders into its atlas column with its own light matrix.
+    for (ci, mat) in cascades.iter().take(shadow.cascades as usize).enumerate() {
+        let x = (ci as u32 * SHADOW_MAP_SIZE) as f32;
+        core.device.cmd_set_viewport(
+            cb,
+            0,
+            &[vk::Viewport::default()
+                .x(x)
+                .y(0.0)
+                .width(SHADOW_MAP_SIZE as f32)
+                .height(SHADOW_MAP_SIZE as f32)
+                .min_depth(0.0)
+                .max_depth(1.0)],
+        );
+        core.device.cmd_set_scissor(
+            cb,
+            0,
+            &[vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: ci as i32 * SHADOW_MAP_SIZE as i32,
+                    y: 0,
+                },
+                extent: vk::Extent2D {
+                    width: SHADOW_MAP_SIZE,
+                    height: SHADOW_MAP_SIZE,
+                },
+            }],
+        );
+        let push = ShadowPush {
+            light_view_proj: mat.to_cols_array_2d(),
+            light_pos_invrange: [0.0; 4],
         };
-        let (inst_first, inst_count) = spans[gi];
-        core.device
-            .cmd_bind_vertex_buffers(cb, 0, &[vb, instance_buf], &[0, inst_first as u64 * 64]);
-        core.device
-            .cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT32);
-        core.device
-            .cmd_draw_indexed(cb, i_count, inst_count, i_first, 0, 0);
+        core.device.cmd_push_constants(
+            cb,
+            shadow.layout,
+            vk::ShaderStageFlags::VERTEX,
+            0,
+            bytemuck::bytes_of(&push),
+        );
+        for (gi, g) in frame.groups.iter().enumerate() {
+            if !g.mat.cast_shadows || g.topology != DrawTopology::Triangles {
+                continue;
+            }
+            let (vb, ib, i_first, i_count) = match &g.source {
+                GroupSource::Static { mesh, .. } => {
+                    let Some(gpu) = gpu_meshes.get(mesh) else {
+                        continue;
+                    };
+                    (gpu.vertex_buffer, gpu.index_buffer, 0u32, gpu.index_count)
+                }
+                GroupSource::Dynamic { .. } => {
+                    let Some(&(first, count)) = dyn_spans.get(&gi) else {
+                        continue;
+                    };
+                    (dyn_vb, dyn_ib, first, count)
+                }
+            };
+            let (inst_first, inst_count) = spans[gi];
+            core.device
+                .cmd_bind_vertex_buffers(cb, 0, &[vb, instance_buf], &[0, inst_first as u64 * 64]);
+            core.device
+                .cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT32);
+            core.device
+                .cmd_draw_indexed(cb, i_count, inst_count, i_first, 0, 0);
+        }
     }
     core.device.cmd_end_render_pass(cb);
 }
@@ -3318,23 +3368,11 @@ unsafe fn gl_record_shadow_pass(
     scene: &OpenGlScene,
     fbo: glow::Framebuffer,
     frame: &ExtractedFrame,
-    view_proj: [[f32; 4]; 4],
+    cascades: &[[[f32; 4]; 4]],
     spans: &[(u32, u32)],
 ) {
     let gl = &scene.ctx.gl;
-    // Depth-only pass from the light with forward depth.
-    let mut sframe = frame.frame;
-    sframe.view_proj = view_proj;
-    gl.bind_buffer(glow::UNIFORM_BUFFER, Some(scene.ubo));
-    gl.buffer_data_u8_slice(
-        glow::UNIFORM_BUFFER,
-        bytemuck::bytes_of(&sframe),
-        glow::DYNAMIC_DRAW,
-    );
-    gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(scene.ubo));
-
     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-    gl.viewport(0, 0, SHADOW_MAP_SIZE as i32, SHADOW_MAP_SIZE as i32);
     gl.depth_mask(true);
     gl.clear_depth_f32(1.0);
     gl.depth_func(glow::LESS);
@@ -3344,13 +3382,25 @@ unsafe fn gl_record_shadow_pass(
     gl.enable(glow::POLYGON_OFFSET_FILL);
     gl.polygon_offset(2.5, 2.0);
     gl.use_program(Some(scene.shadow_program));
+    let mat_loc = gl.get_uniform_location(scene.shadow_program, "u_light_view_proj");
 
-    for (gi, g) in frame.groups.iter().enumerate() {
-        if !g.mat.cast_shadows || g.topology != DrawTopology::Triangles {
-            continue;
+    for (ci, view_proj) in cascades.iter().enumerate() {
+        // Each cascade renders into its atlas column.
+        gl.viewport(
+            ci as i32 * SHADOW_MAP_SIZE as i32,
+            0,
+            SHADOW_MAP_SIZE as i32,
+            SHADOW_MAP_SIZE as i32,
+        );
+        if let Some(u) = &mat_loc {
+            gl.uniform_matrix_4_f32_slice(Some(u), false, bytemuck::cast_slice(view_proj));
         }
-        let (inst_first, inst_count) = spans[gi];
-        match &g.source {
+        for (gi, g) in frame.groups.iter().enumerate() {
+            if !g.mat.cast_shadows || g.topology != DrawTopology::Triangles {
+                continue;
+            }
+            let (inst_first, inst_count) = spans[gi];
+            match &g.source {
             GroupSource::Static { mesh, .. } => {
                 let Some(gpu) = scene.gpu_mesh_cache.get(mesh) else {
                     continue;
@@ -3392,16 +3442,18 @@ unsafe fn gl_record_shadow_pass(
                     0,
                     1,
                 );
+                }
             }
         }
     }
     gl.disable(glow::POLYGON_OFFSET_FILL);
 }
 
-/// Depth texture + FBO with comparison sampling for one shadow map.
+/// Depth texture + FBO (`cascades` columns wide) with comparison sampling.
 #[cfg(feature = "opengl")]
 unsafe fn gl_create_shadow_target(
     gl: &glow::Context,
+    cascades: u32,
 ) -> Result<(glow::Framebuffer, glow::Texture), Box<dyn std::error::Error>> {
     let tex = gl.create_texture().map_err(|e| e.to_string())?;
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -3409,7 +3461,7 @@ unsafe fn gl_create_shadow_target(
         glow::TEXTURE_2D,
         0,
         glow::DEPTH_COMPONENT32F as i32,
-        SHADOW_MAP_SIZE as i32,
+        (SHADOW_MAP_SIZE * cascades) as i32,
         SHADOW_MAP_SIZE as i32,
         0,
         glow::DEPTH_COMPONENT,
@@ -3506,16 +3558,18 @@ impl OpenGlScene {
             )?
         };
 
+        // Dedicated depth-only program: light matrix via u_light_view_proj.
         let shadow_program = unsafe {
             super::opengl::shader::compile_program(
                 &ctx.gl,
-                &super::opengl::shader::expand_embedded(GL_SCENE_VERT)?,
-                "#version 330 core\nvoid main() {}\n",
+                &super::opengl::shader::expand_embedded(GL_SHADOW_VERT)?,
+                "#version 330 core\nin vec3 vWorld;\nvoid main() {}\n",
             )?
         };
 
-        let (shadow_fbo, shadow_tex) = unsafe { gl_create_shadow_target(&ctx.gl)? };
-        let (shadow_spot_fbo, shadow_spot_tex) = unsafe { gl_create_shadow_target(&ctx.gl)? };
+        // Directional map is a 2-cascade atlas (2× wide); spot is single.
+        let (shadow_fbo, shadow_tex) = unsafe { gl_create_shadow_target(&ctx.gl, 2)? };
+        let (shadow_spot_fbo, shadow_spot_tex) = unsafe { gl_create_shadow_target(&ctx.gl, 1)? };
 
         let (uniforms, ubo, instance_vbo, dyn_vao, dyn_vbo, dyn_ebo) = unsafe {
             let gl = &ctx.gl;
@@ -3811,22 +3865,13 @@ impl OpenGlScene {
             );
 
             if frame.has_shadow {
-                gl_record_shadow_pass(
-                    self,
-                    self.shadow_fbo,
-                    frame,
-                    frame.frame.light_space,
-                    &inst.shadow,
-                );
+                // GL has no y-flip: light matrices are used as computed.
+                let dir = [frame.frame.light_space, frame.frame.light_space_far];
+                gl_record_shadow_pass(self, self.shadow_fbo, frame, &dir, &inst.shadow);
             }
             if frame.has_spot_shadow {
-                gl_record_shadow_pass(
-                    self,
-                    self.shadow_spot_fbo,
-                    frame,
-                    frame.frame.spot_light_space,
-                    &inst.shadow,
-                );
+                let spot = [frame.frame.spot_light_space];
+                gl_record_shadow_pass(self, self.shadow_spot_fbo, frame, &spot, &inst.shadow);
             }
             if frame.has_shadow || frame.has_spot_shadow {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);

@@ -39,10 +39,11 @@ vec3 perturb_normal(vec3 N, vec3 T, float signBit, vec3 mapN) {
     return normalize(TBN * mapN);
 }
 
-// PCF 3x3 shadow lookup. 1.0 = fully lit.
+// PCF 3x3 shadow lookup into cascade column `col` of an `n`-wide atlas.
 // GL: texture row 0 is the framebuffer bottom (ndc.y = -1) and window depth
 // is (ndc.z+1)/2 with the default depth range.
-float shadow_pcf(sampler2DShadow map, mat4 light_space, vec4 params, vec3 worldPos, vec3 N) {
+float shadow_pcf(sampler2DShadow map, mat4 light_space, vec4 params,
+                 vec3 worldPos, vec3 N, float col, float n) {
     if (params.x < 0.5) {
         return 1.0;
     }
@@ -52,9 +53,9 @@ float shadow_pcf(sampler2DShadow map, mat4 light_space, vec4 params, vec3 worldP
     if (clip.w <= 0.0 || abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    vec2 uv = ndc.xy * 0.5 + 0.5;
+    vec2 uv = vec2((ndc.x * 0.5 + 0.5 + col) / n, ndc.y * 0.5 + 0.5);
     float ref = ndc.z * 0.5 + 0.5 - params.z;
-    float texel = params.y;
+    vec2 texel = vec2(params.y / n, params.y);
     float sum = 0.0;
     for (int dx = -1; dx <= 1; ++dx) {
         for (int dy = -1; dy <= 1; ++dy) {
@@ -62,6 +63,14 @@ float shadow_pcf(sampler2DShadow map, mat4 light_space, vec4 params, vec3 worldP
         }
     }
     return sum / 9.0;
+}
+
+// Directional CSM: pick a cascade by view distance, then PCF that column.
+float shadow_directional(vec3 worldPos, vec3 N) {
+    float vdist = distance(worldPos, frame.view_pos.xyz);
+    float col = (vdist < frame.csm.x) ? 0.0 : 1.0;
+    mat4 ls = (col < 0.5) ? frame.light_space : frame.light_space_far;
+    return shadow_pcf(shadowMap, ls, frame.shadow_params, worldPos, N, col, frame.csm.y);
 }
 
 void main() {
@@ -138,8 +147,7 @@ void main() {
             radiance = light.color_shadow.rgb;
             // u_flags_mode.w = receives shadows
             if (light.color_shadow.w > 0.5 && u_flags_mode.w > 0.5) {
-                radiance *= shadow_pcf(
-                    shadowMap, frame.light_space, frame.shadow_params, vPos, N);
+                radiance *= shadow_directional(vPos, N);
             }
         } else {
             vec3 toLight = light.pos_range.xyz - vPos;
@@ -152,8 +160,7 @@ void main() {
                 float satt = clamp((cd - light.cone.x) * light.cone.y, 0.0, 1.0);
                 att *= satt * satt;
                 if (light.color_shadow.w > 0.5 && u_flags_mode.w > 0.5) {
-                    att *= shadow_pcf(
-                        spotShadowMap, frame.spot_light_space, frame.spot_shadow_params, vPos, N);
+                    att *= shadow_pcf(spotShadowMap, frame.spot_light_space, frame.spot_shadow_params, vPos, N, 0.0, 1.0);
                 }
             }
             radiance = light.color_shadow.rgb * att;

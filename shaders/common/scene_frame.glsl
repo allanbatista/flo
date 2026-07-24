@@ -18,7 +18,8 @@ struct Light {
 
 FRAME_UBO_LAYOUT uniform FrameData {
     mat4 view_proj;
-    mat4 light_space;         // world -> shadow clip (directional shadow)
+    mat4 light_space;         // directional CSM cascade 0 (near)
+    mat4 light_space_far;     // directional CSM cascade 1 (far)
     mat4 spot_light_space;    // world -> shadow clip (spot shadow)
     vec4 view_pos;            // xyz camera position, w = active light count
     vec4 ambient_exposure;    // rgb ambient radiance, w = exposure
@@ -29,6 +30,7 @@ FRAME_UBO_LAYOUT uniform FrameData {
     vec4 fog_inscatter;       // atmospheric: xyz inscattering · w = directional light exponent
     vec4 fog_dir_color;       // rgb directional-light inscattering color
     vec4 tonemap;             // x = mode, y = LUT dims (48/32/64)
+    vec4 csm;                 // x = cascade split (view dist), y = cascade count
     Light lights[MAX_LIGHTS];
 } frame;
 
