@@ -86,6 +86,8 @@ pub enum TexFormat {
     Rgba16Float,
     R32Float,
     Rgba32Float,
+    /// Shared-exponent packed RGB (used by tonemapping LUTs).
+    Rgb9e5Ufloat,
     Bc1RgbaUnorm,
     Bc1RgbaUnormSrgb,
     Bc2RgbaUnorm,
@@ -146,7 +148,8 @@ impl TexFormat {
         match self {
             R8Unorm => 1,
             Rg8Unorm | R16Float => 2,
-            Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb | Rg16Float | R32Float => 4,
+            Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb | Rg16Float | R32Float
+            | Rgb9e5Ufloat => 4,
             Rgba16Float => 8,
             Rgba32Float => 16,
             // Compressed 4×4 blocks:

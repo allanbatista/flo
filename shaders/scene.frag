@@ -4,6 +4,9 @@
 #define FRAME_UBO_LAYOUT layout(set = 0, binding = 0, std140)
 #include "common/scene_frame.glsl"
 #include "common/pbr_lighting.glsl"
+
+// Tonemapping LUT (sampled by tonemap.glsl); declared before the include.
+layout(set = 0, binding = 3) uniform sampler3D dt_lut;
 #include "common/tonemap.glsl"
 
 layout(set = 0, binding = 1) uniform sampler2DShadow shadowMap;
@@ -108,7 +111,7 @@ void main() {
     }
 
     if (unlit > 0.5) {
-        vec3 uc = tonemap_display(base.rgb);
+        vec3 uc = tonemap_display(base.rgb, int(frame.tonemap.x + 0.5), frame.tonemap.y);
         // Bevy additive: rgb premultiplied by alpha, alpha 0 (dst keeps full weight).
         if (alphaMode == 4) {
             uc *= outA;
@@ -166,7 +169,7 @@ void main() {
     color += emissive * outA;
     color *= frame.ambient_exposure.w;
     color = apply_distance_fog(color, vPos, -V, fogDirToLight);
-    color = tonemap_display(color);
+    color = tonemap_display(color, int(frame.tonemap.x + 0.5), frame.tonemap.y);
     // Bevy additive: rgb premultiplied by alpha, alpha 0 (dst keeps full weight).
     if (alphaMode == 4) {
         color *= outA;

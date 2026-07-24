@@ -82,6 +82,8 @@ pub struct FrameData {
     pub fog_params: [f32; 4],
     pub fog_inscatter: [f32; 4],
     pub fog_dir_color: [f32; 4],
+    /// x = tonemap mode, y = LUT dims (48/32/64)
+    pub tonemap: [f32; 4],
     pub lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -224,6 +226,8 @@ pub struct ExtractedFrame {
     pub groups: Vec<DrawGroup>,
     /// bevy_egui output converted for the legacy painters.
     pub egui: Option<super::egui_bridge::EguiPaint>,
+    /// Tonemapping LUT to bind this frame (None → dummy 1³).
+    pub active_lut: Option<AssetId<Image>>,
 }
 
 /// Hash key for instancing: same mesh + same material + same pipeline state.
@@ -376,6 +380,27 @@ impl FloSceneRenderer {
         }
     }
 
+    /// Upload a tonemapping LUT (3D) once. Returns its cube dimension.
+    fn ensure_lut(&mut self, id: AssetId<Image>, images: &Assets<Image>) -> Option<u32> {
+        let img = images.get(id)?;
+        let sz = img.texture_descriptor.size;
+        let dims = (sz.width, sz.height, sz.depth_or_array_layers);
+        // LUTs are linear (Rgb9e5 / Rgba8Unorm), never sRGB-reinterpreted.
+        let fmt = map_tex_format(img.texture_descriptor.format, false)?;
+        let bytes = img.data.as_ref()?;
+        // Expect the full 3D volume.
+        if bytes.len() < fmt.level_bytes(dims.0, dims.1) * dims.2 as usize {
+            return None;
+        }
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            SceneGpu::Vulkan(gpu_be) => gpu_be.ensure_lut(id, bytes, dims, fmt),
+            #[cfg(feature = "opengl")]
+            SceneGpu::OpenGl(gpu_be) => gpu_be.ensure_lut(id, bytes, dims, fmt),
+        }
+        Some(dims.0)
+    }
+
     fn ensure_material_images(&mut self, mat: &ResolvedMat, images: &Assets<Image>) {
         // (id, srgb) — base/emissive are color data, the rest linear.
         let wanted = [
@@ -453,9 +478,7 @@ pub fn flo_diagnostics(
     mut warned: Local<u8>,
     cams_2d: Query<(), With<Camera2d>>,
     ui_nodes: Query<(), With<bevy::ui::Node>>,
-    tonemaps: Query<&bevy::core_pipeline::tonemapping::Tonemapping, With<Camera3d>>,
 ) {
-    use bevy::core_pipeline::tonemapping::Tonemapping;
     if *warned & 1 == 0 && !cams_2d.is_empty() {
         warn!("flo: Camera2d found; flo renders 3D only (2D/sprites are not drawn)");
         *warned |= 1;
@@ -463,14 +486,6 @@ pub fn flo_diagnostics(
     if *warned & 2 == 0 && !ui_nodes.is_empty() {
         warn!("flo: bevy_ui nodes found; UI is not drawn (use the egui integration)");
         *warned |= 2;
-    }
-    if *warned & 4 == 0
-        && tonemaps
-            .iter()
-            .any(|t| !matches!(t, Tonemapping::AcesFitted))
-    {
-        warn!("flo: camera tonemapping differs from AcesFitted; flo always applies ACES fitted");
-        *warned |= 4;
     }
 }
 
@@ -480,6 +495,67 @@ pub fn flo_diagnostics(
 pub struct AssetInval<'w, 's> {
     images: MessageReader<'w, 's, AssetEvent<Image>>,
     meshes: MessageReader<'w, 's, AssetEvent<Mesh>>,
+}
+
+/// Light queries bundled to save system-parameter slots.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct LightQueries<'w, 's> {
+    dir: Query<
+        'w,
+        's,
+        (
+            &'static DirectionalLight,
+            &'static GlobalTransform,
+            Option<&'static InheritedVisibility>,
+            Option<&'static CascadeShadowConfig>,
+        ),
+    >,
+    point: Query<
+        'w,
+        's,
+        (
+            &'static PointLight,
+            &'static GlobalTransform,
+            Option<&'static InheritedVisibility>,
+        ),
+    >,
+    spot: Query<
+        'w,
+        's,
+        (
+            &'static SpotLight,
+            &'static GlobalTransform,
+            Option<&'static InheritedVisibility>,
+        ),
+    >,
+}
+
+// Tonemap mode constants (match tonemap.glsl).
+const TONEMAP_ACES: f32 = 3.0;
+const TONEMAP_TONY: f32 = 6.0;
+
+/// Bevy `Tonemapping` → (shader mode, LUT selection). LUT modes return a
+/// `Some(kind)` picking which `TonemappingLuts` handle to bind.
+fn tonemap_mode(t: Option<&bevy::core_pipeline::tonemapping::Tonemapping>) -> (f32, Option<LutKind>) {
+    use bevy::core_pipeline::tonemapping::Tonemapping as T;
+    match t.copied().unwrap_or(T::TonyMcMapface) {
+        T::None => (0.0, None),
+        T::Reinhard => (1.0, None),
+        T::ReinhardLuminance => (2.0, None),
+        T::AcesFitted => (TONEMAP_ACES, None),
+        T::AgX => (4.0, Some(LutKind::AgX)),
+        T::SomewhatBoringDisplayTransform => (5.0, None),
+        T::TonyMcMapface => (TONEMAP_TONY, Some(LutKind::Tony)),
+        T::BlenderFilmic => (7.0, Some(LutKind::Blender)),
+        T::KhronosPbrNeutral => (8.0, None),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LutKind {
+    Tony,
+    AgX,
+    Blender,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -493,6 +569,7 @@ pub fn flo_render_scene(
             Option<&Exposure>,
             Option<&bevy::pbr::DistanceFog>,
             Option<&bevy::light::AmbientLight>,
+            Option<&bevy::core_pipeline::tonemapping::Tonemapping>,
         ),
         With<Camera3d>,
     >,
@@ -512,18 +589,12 @@ pub fn flo_render_scene(
     images: Res<Assets<Image>>,
     inverse_bindposes: Res<Assets<SkinnedMeshInverseBindposes>>,
     joint_tf: Query<&GlobalTransform>,
-    dir_lights: Query<(
-        &DirectionalLight,
-        &GlobalTransform,
-        Option<&InheritedVisibility>,
-        Option<&CascadeShadowConfig>,
-    )>,
-    point_lights: Query<(&PointLight, &GlobalTransform, Option<&InheritedVisibility>)>,
-    spot_lights: Query<(&SpotLight, &GlobalTransform, Option<&InheritedVisibility>)>,
+    lights: LightQueries,
     ambient: Option<Res<GlobalAmbientLight>>,
     clear_color: Option<Res<ClearColor>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     egui_q: Query<(&bevy_egui::EguiRenderOutput, &bevy_egui::EguiOutput)>,
+    tonemap_luts: Option<Res<bevy::core_pipeline::tonemapping::TonemappingLuts>>,
     mut asset_events: AssetInval,
 ) {
     let Some(mut renderer) = renderer else {
@@ -579,7 +650,8 @@ pub fn flo_render_scene(
         .filter(|(cam, ..)| cam.is_active)
         .min_by_key(|(cam, ..)| cam.order);
 
-    let Some((camera, cam_tf, projection, exposure, fog, cam_ambient)) = active_cam else {
+    let Some((camera, cam_tf, projection, exposure, fog, cam_ambient, tonemapping)) = active_cam
+    else {
         renderer.render_extracted(&ExtractedFrame {
             frame: empty_frame(),
             clear_color: resolve_clear_color(None, clear_color.as_deref()),
@@ -588,6 +660,7 @@ pub fn flo_render_scene(
             has_spot_shadow: false,
             groups: Vec::new(),
             egui: egui_paint,
+            active_lut: None,
         });
         return;
     };
@@ -603,19 +676,36 @@ pub fn flo_render_scene(
         .unwrap_or_else(bevy_exposure_blender);
 
     let total_lights =
-        dir_lights.iter().count() + point_lights.iter().count() + spot_lights.iter().count();
+        lights.dir.iter().count() + lights.point.iter().count() + lights.spot.iter().count();
     if total_lights > MAX_LIGHTS {
         renderer.warn_once("light-overflow", || {
             format!("{total_lights} lights in scene; flo uses the first {MAX_LIGHTS}")
         });
     }
-    if point_lights.iter().any(|(pl, ..)| pl.shadow_maps_enabled) {
+    if lights.point.iter().any(|(pl, ..)| pl.shadow_maps_enabled) {
         renderer.warn_once("point-shadow", || {
             "point light shadows (cube maps) are not implemented; light renders unshadowed".into()
         });
     }
-    let (lights, n_lights, shadow, spot_shadow) =
-        extract_lights(&dir_lights, &point_lights, &spot_lights, cam_tf, projection);
+    let (gpu_lights, n_lights, shadow, spot_shadow) =
+        extract_lights(&lights.dir, &lights.point, &lights.spot, cam_tf, projection);
+
+    // Tonemapping: mode + LUT (default TonyMcMapface). Upload the LUT once.
+    let (tm_mode, lut_kind) = tonemap_mode(tonemapping);
+    let mut active_lut: Option<AssetId<Image>> = None;
+    let mut lut_dims = 48.0f32;
+    if let (Some(kind), Some(luts)) = (lut_kind, tonemap_luts.as_deref()) {
+        let handle = match kind {
+            LutKind::Tony => &luts.tony_mc_mapface,
+            LutKind::AgX => &luts.agx,
+            LutKind::Blender => &luts.blender_filmic,
+        };
+        let id = handle.id();
+        if let Some(dims) = renderer.ensure_lut(id, &images) {
+            active_lut = Some(id);
+            lut_dims = dims as f32;
+        }
+    }
 
     // Per-camera AmbientLight overrides the GlobalAmbientLight resource.
     let (amb_color, amb_brightness) = match cam_ambient {
@@ -660,7 +750,8 @@ pub fn flo_render_scene(
         fog_params,
         fog_inscatter,
         fog_dir_color,
-        lights,
+        tonemap: [tm_mode, lut_dims, 0.0, 0.0],
+        lights: gpu_lights,
     };
 
     // --- Gather draw groups ---
@@ -786,6 +877,7 @@ pub fn flo_render_scene(
         has_spot_shadow: spot_shadow.is_some(),
         groups,
         egui: egui_paint,
+        active_lut,
     });
 }
 
@@ -806,6 +898,7 @@ fn empty_frame() -> FrameData {
         fog_params: [0.0; 4],
         fog_inscatter: [0.0; 4],
         fog_dir_color: [0.0; 4],
+        tonemap: [TONEMAP_TONY, 48.0, 0.0, 0.0],
         lights: [GpuLight::zeroed(); MAX_LIGHTS],
     }
 }
@@ -1192,6 +1285,7 @@ fn map_tex_format(
         F::Rgba16Float => T::Rgba16Float,
         F::R32Float => T::R32Float,
         F::Rgba32Float => T::Rgba32Float,
+        F::Rgb9e5Ufloat => T::Rgb9e5Ufloat,
         F::Bc1RgbaUnorm => T::Bc1RgbaUnorm,
         F::Bc1RgbaUnormSrgb => T::Bc1RgbaUnormSrgb,
         F::Bc2RgbaUnorm => T::Bc2RgbaUnorm,
@@ -1960,6 +2054,10 @@ struct VulkanScene {
     sampler_cache: HashMap<crate::scene::texture_data::SamplerDesc, vk::Sampler>,
     set_cache: HashMap<[Option<AssetId<Image>>; 5], vk::DescriptorSet>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, VulkanGpuMesh>,
+    /// 3D tonemapping LUTs, and the fallback bound when no LUT mode is active.
+    lut_cache: HashMap<AssetId<Image>, Texture>,
+    default_lut: Texture,
+    lut_sampler: vk::Sampler,
     /// Texture formats already reported as unsupported (warn once).
     warned_fmt: std::collections::HashSet<String>,
     /// Lazily created when bevy_egui output shows up.
@@ -2041,6 +2139,12 @@ impl VulkanScene {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // binding 3: tonemapping LUT (sampler3D)
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -2161,11 +2265,26 @@ impl VulkanScene {
             mk_tex(&TextureData::new_linear(vec![255, 255, 255, 255], 1, 1))?, // ao
             mk_tex(&TextureData::new(vec![255, 255, 255, 255], 1, 1))?, // emissive (white sRGB)
         ];
+        // 1³ white default so binding 3 is always valid (analytic tonemap modes).
+        let default_lut = Texture::create_3d(
+            &core.instance,
+            &core.device,
+            core.physical_device,
+            core.command_pool,
+            core.graphics_queue,
+            &[255, 255, 255, 255],
+            (1, 1, 1),
+            crate::scene::texture_data::TexFormat::Rgba8Unorm,
+        )?;
+        let lut_sampler = super::vulkan::texture::create_sampler_from_desc(
+            &core.device,
+            &crate::scene::texture_data::SamplerDesc::default(),
+        )?;
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 5 * 256 + 4 * MAX_FRAMES_IN_FLIGHT as u32,
+                descriptor_count: 5 * 256 + 6 * MAX_FRAMES_IN_FLIGHT as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
@@ -2214,6 +2333,8 @@ impl VulkanScene {
                 shadow_spot.sampler,
                 2,
             );
+            // binding 3: default LUT (rebound per frame if a LUT mode is active)
+            update_descriptor_sets_texture(&core.device, set, default_lut.view, lut_sampler, 3);
             frame_ubos.push(ubo);
             frame_sets.push(set);
             instance_bufs.push(StreamBuf::new(
@@ -2254,6 +2375,9 @@ impl VulkanScene {
             sampler_cache: HashMap::new(),
             set_cache: HashMap::new(),
             gpu_mesh_cache: HashMap::new(),
+            lut_cache: HashMap::new(),
+            default_lut,
+            lut_sampler,
             warned_fmt: std::collections::HashSet::new(),
             egui: None,
         })
@@ -2371,6 +2495,34 @@ impl VulkanScene {
                 self.tex_cache.insert(id, (tex, sampler));
             }
             Err(e) => eprintln!("flo: texture upload {id:?}: {e}"),
+        }
+    }
+
+    /// Upload a tonemapping LUT (3D) once, cached by asset id.
+    fn ensure_lut(
+        &mut self,
+        id: AssetId<Image>,
+        bytes: &[u8],
+        dims: (u32, u32, u32),
+        fmt: crate::scene::texture_data::TexFormat,
+    ) {
+        if self.lut_cache.contains_key(&id) {
+            return;
+        }
+        match Texture::create_3d(
+            &self.core.instance,
+            &self.core.device,
+            self.core.physical_device,
+            self.core.command_pool,
+            self.core.graphics_queue,
+            bytes,
+            dims,
+            fmt,
+        ) {
+            Ok(t) => {
+                self.lut_cache.insert(id, t);
+            }
+            Err(e) => eprintln!("flo vulkan LUT upload: {e}"),
         }
     }
 
@@ -2496,6 +2648,21 @@ impl VulkanScene {
             }
         };
         let slot = self.core.current_frame;
+
+        // Rebind this slot's LUT (binding 3) to the active LUT, or the default.
+        // Safe to update: begin_frame waited on this slot's fence.
+        let lut_view = frame
+            .active_lut
+            .and_then(|id| self.lut_cache.get(&id))
+            .map(|t| t.view)
+            .unwrap_or(self.default_lut.view);
+        update_descriptor_sets_texture(
+            &self.core.device,
+            self.frame_sets[slot],
+            lut_view,
+            self.lut_sampler,
+            3,
+        );
 
         // Per-slot uploads (safe: begin_frame waited on this slot's fence).
         let (instances, spans) = build_instance_data(&frame.groups);
@@ -2985,6 +3152,9 @@ struct OpenGlScene {
     tex_cache: HashMap<AssetId<Image>, glow::Texture>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, OpenGlGpuMesh>,
     default_textures: [glow::Texture; 5],
+    /// 3D tonemapping LUTs + the 1³ fallback bound on analytic modes.
+    lut_cache: HashMap<AssetId<Image>, glow::Texture>,
+    default_lut: glow::Texture,
     /// Lazily created when bevy_egui output shows up.
     egui_painter: Option<egui_glow::Painter>,
 }
@@ -3227,6 +3397,9 @@ impl OpenGlScene {
             if let Some(u) = gl.get_uniform_location(program, "spotShadowMap") {
                 gl.uniform_1_i32(Some(&u), 6);
             }
+            if let Some(u) = gl.get_uniform_location(program, "dt_lut") {
+                gl.uniform_1_i32(Some(&u), 7);
+            }
             let ubo = gl.create_buffer().map_err(|e| e.to_string())?;
             gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(ubo));
 
@@ -3288,6 +3461,15 @@ impl OpenGlScene {
             ext.contains("GL_EXT_texture_compression_s3tc")
                 && ext.contains("GL_ARB_texture_compression_bptc")
         };
+        // 1³ white default so unit 7 is always a valid sampler3D.
+        let default_lut = unsafe {
+            super::opengl::advanced::upload_texture_3d(
+                &ctx.gl,
+                &[255, 255, 255, 255],
+                (1, 1, 1),
+                crate::scene::texture_data::TexFormat::Rgba8Unorm,
+            )?
+        };
 
         Ok(Self {
             ctx,
@@ -3312,8 +3494,32 @@ impl OpenGlScene {
             tex_cache: HashMap::new(),
             gpu_mesh_cache: HashMap::new(),
             default_textures,
+            lut_cache: HashMap::new(),
+            default_lut,
             egui_painter: None,
         })
+    }
+
+    /// Upload a tonemapping LUT (3D) once, cached by asset id.
+    fn ensure_lut(
+        &mut self,
+        id: AssetId<Image>,
+        bytes: &[u8],
+        dims: (u32, u32, u32),
+        fmt: crate::scene::texture_data::TexFormat,
+    ) {
+        if self.lut_cache.contains_key(&id) {
+            return;
+        }
+        if self.ctx.make_current().is_err() {
+            return;
+        }
+        match unsafe { super::opengl::advanced::upload_texture_3d(&self.ctx.gl, bytes, dims, fmt) } {
+            Ok(t) => {
+                self.lut_cache.insert(id, t);
+            }
+            Err(e) => eprintln!("flo gl LUT upload: {e}"),
+        }
     }
 
     /// Delete GPU copies of modified/removed assets (single context: no fence).
@@ -3500,11 +3706,17 @@ impl OpenGlScene {
             );
             gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(self.ubo));
 
-            // Shadow maps on units 5/6 for the whole pass.
+            // Shadow maps on units 5/6, tonemapping LUT on unit 7.
             gl.active_texture(glow::TEXTURE5);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_tex));
             gl.active_texture(glow::TEXTURE6);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_spot_tex));
+            let lut = frame
+                .active_lut
+                .and_then(|id| self.lut_cache.get(&id).copied())
+                .unwrap_or(self.default_lut);
+            gl.active_texture(glow::TEXTURE7);
+            gl.bind_texture(glow::TEXTURE_3D, Some(lut));
 
             let mut cur_class = 0usize;
             gl.disable(glow::BLEND);

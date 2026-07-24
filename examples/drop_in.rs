@@ -4,7 +4,6 @@
 //! Run: cargo run --example drop_in [FLO_BACKEND=vulkan|opengl]
 //! Reference render with Bevy's own wgpu path: BACKEND=bevy
 
-use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::settings::WgpuSettings;
@@ -64,8 +63,6 @@ fn setup(
 ) {
     let mut cam = commands.spawn((
         Camera3d::default(),
-        // Flo tonemaps with ACES fitted; align the Bevy reference path.
-        Tonemapping::AcesFitted,
         Transform::from_xyz(0.0, 2.5, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     // FOG_TEST=1: exponential distance fog.

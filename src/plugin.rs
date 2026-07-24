@@ -13,7 +13,6 @@ use bevy::light::LightPlugin;
 use bevy::gizmos::GizmoPlugin;
 use bevy::camera::CameraPlugin;
 use bevy::core_pipeline::CorePipelinePlugin;
-use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::scene::ScenePlugin;
 use bevy::transform::TransformPlugin;
 use bevy::animation::AnimationPlugin;
@@ -174,11 +173,11 @@ impl Plugin for FloPlugin {
                         PbrPlugin::default(),
                         GizmoPlugin,
                     ),
-                ))
-                // Match Flo GLSL tonemap (ACES fitted). Default Camera3d is TonyMcMapface.
-                .add_systems(PostStartup, align_bevy_tonemapping);
+                ));
+                // Flo now matches the camera's Tonemapping (default TonyMcMapface),
+                // so the Bevy reference path needs no alignment.
                 println!(
-                    "flo: bevy present_mode={:?} winit=Continuous tonemap=AcesFitted",
+                    "flo: bevy present_mode={:?} winit=Continuous",
                     window.present_mode
                 );
             }
@@ -225,13 +224,6 @@ impl Plugin for FloPlugin {
                 .add_plugins(FloRenderPlugin { backend });
             }
         }
-    }
-}
-
-/// Align Bevy camera tonemap with Flo (`shaders/common/tonemap.glsl` ACES fitted).
-fn align_bevy_tonemapping(mut cameras: Query<&mut Tonemapping, With<Camera3d>>) {
-    for mut tonemap in &mut cameras {
-        *tonemap = Tonemapping::AcesFitted;
     }
 }
 

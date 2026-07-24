@@ -94,6 +94,7 @@ fn gl_format(fmt: crate::scene::texture_data::TexFormat) -> (u32, u32, u32) {
         Rgba16Float => (glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
         R32Float => (glow::R32F, glow::RED, glow::FLOAT),
         Rgba32Float => (glow::RGBA32F, glow::RGBA, glow::FLOAT),
+        Rgb9e5Ufloat => (glow::RGB9_E5, glow::RGB, glow::UNSIGNED_INT_5_9_9_9_REV),
         Bc1RgbaUnorm => (glow::COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0),
         Bc1RgbaUnormSrgb => (glow::COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT, 0, 0),
         Bc2RgbaUnorm => (0x83F2, 0, 0), // DXT3
@@ -158,6 +159,37 @@ pub unsafe fn upload_gpu_image(
             );
         }
     }
+    Ok(tex)
+}
+
+/// Single-mip 3D texture (tonemapping LUTs). `bytes` is x-fastest, then y, z.
+pub unsafe fn upload_texture_3d(
+    gl: &glow::Context,
+    bytes: &[u8],
+    dims: (u32, u32, u32),
+    fmt: crate::scene::texture_data::TexFormat,
+) -> Result<glow::Texture, Box<dyn std::error::Error>> {
+    let (internal, format, ty) = gl_format(fmt);
+    let tex = gl.create_texture().map_err(|e| format!("tex3d: {e}"))?;
+    gl.bind_texture(glow::TEXTURE_3D, Some(tex));
+    gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_R, glow::CLAMP_TO_EDGE as i32);
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+    gl.tex_image_3d(
+        glow::TEXTURE_3D,
+        0,
+        internal as i32,
+        dims.0 as i32,
+        dims.1 as i32,
+        dims.2 as i32,
+        0,
+        format,
+        ty,
+        glow::PixelUnpackData::Slice(Some(bytes)),
+    );
     Ok(tex)
 }
 

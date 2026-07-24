@@ -25,6 +25,7 @@ pub fn vk_format(fmt: TexFormat) -> vk::Format {
         Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
         R32Float => vk::Format::R32_SFLOAT,
         Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+        Rgb9e5Ufloat => vk::Format::E5B9G9R9_UFLOAT_PACK32,
         Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
         Bc1RgbaUnormSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
         Bc2RgbaUnorm => vk::Format::BC2_UNORM_BLOCK,
@@ -205,6 +206,132 @@ impl Texture {
             memory,
             view,
             mip_levels,
+        })
+    }
+
+    /// Single-mip 3D texture (tonemapping LUTs). `bytes` is x-fastest, then y,
+    /// then z (matches wgpu's 3D upload order).
+    pub fn create_3d(
+        instance: &Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        command_pool: vk::CommandPool,
+        queue: vk::Queue,
+        bytes: &[u8],
+        dims: (u32, u32, u32),
+        fmt: TexFormat,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let format = vk_format(fmt);
+        let (staging_buffer, staging_memory) = create_buffer(
+            instance,
+            device,
+            physical_device,
+            bytes.len().max(1) as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        unsafe {
+            let ptr = device.map_memory(
+                staging_memory,
+                0,
+                bytes.len().max(1) as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            device.unmap_memory(staging_memory);
+        }
+
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_3D)
+            .extent(vk::Extent3D {
+                width: dims.0,
+                height: dims.1,
+                depth: dims.2,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .format(format)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .samples(vk::SampleCountFlags::TYPE_1);
+        let image = unsafe { device.create_image(&image_info, None)? };
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(find_memory_type(
+                instance,
+                physical_device,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?);
+        let memory = unsafe { device.allocate_memory(&alloc, None)? };
+        unsafe { device.bind_image_memory(image, memory, 0)? };
+
+        transition_image_layout(
+            device,
+            command_pool,
+            queue,
+            image,
+            1,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        )?;
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: dims.0,
+                height: dims.1,
+                depth: dims.2,
+            });
+        let cb = begin_single_time_commands(device, command_pool)?;
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                cb,
+                staging_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        end_single_time_commands(device, command_pool, queue, cb)?;
+        transition_image_layout(
+            device,
+            command_pool,
+            queue,
+            image,
+            1,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+        unsafe {
+            device.destroy_buffer(staging_buffer, None);
+            device.free_memory(staging_memory, None);
+        }
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_3D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { device.create_image_view(&view_info, None)? };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            mip_levels: 1,
         })
     }
 

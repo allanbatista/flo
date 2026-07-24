@@ -28,6 +28,7 @@ FRAME_UBO_LAYOUT uniform FrameData {
     vec4 fog_params;          // linear: x start, y end · exp/exp2: x density · atmospheric: xyz extinction
     vec4 fog_inscatter;       // atmospheric: xyz inscattering · w = directional light exponent
     vec4 fog_dir_color;       // rgb directional-light inscattering color
+    vec4 tonemap;             // x = mode, y = LUT dims (48/32/64)
     Light lights[MAX_LIGHTS];
 } frame;
 

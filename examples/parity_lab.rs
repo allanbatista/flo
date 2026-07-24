@@ -8,8 +8,8 @@
 //!   SCENE=basic FLO_BACKEND=vulkan cargo run --release --example parity_lab
 
 use bevy::asset::RenderAssetUsages;
-use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::Image;
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -87,14 +87,32 @@ fn mutate_once(
     m.done = true;
 }
 
+/// TONEMAP=aces|reinhard|reinhardlum|tony|agx|blender|none|boring|pbrneutral
+fn tonemap_from_env() -> Option<Tonemapping> {
+    use Tonemapping::*;
+    Some(match std::env::var("TONEMAP").ok()?.as_str() {
+        "none" => None,
+        "reinhard" => Reinhard,
+        "reinhardlum" => ReinhardLuminance,
+        "aces" => AcesFitted,
+        "agx" => AgX,
+        "boring" => SomewhatBoringDisplayTransform,
+        "tony" => TonyMcMapface,
+        "blender" => BlenderFilmic,
+        "pbrneutral" => KhronosPbrNeutral,
+        _ => return Option::None,
+    })
+}
+
 /// Shared camera + key light, so every scene frames the same way.
 fn spawn_common(commands: &mut Commands, fog: bool) {
     let mut cam = commands.spawn((
         Camera3d::default(),
-        // Flo tonemaps ACES fitted today; align the Bevy reference until Phase 3.
-        Tonemapping::AcesFitted,
         Transform::from_xyz(0.0, 3.0, 7.0).looking_at(Vec3::new(0.0, 0.5, 0.0), Vec3::Y),
     ));
+    if let Some(tm) = tonemap_from_env() {
+        cam.insert(tm);
+    }
     if fog {
         cam.insert(DistanceFog {
             color: Color::srgb(0.6, 0.65, 0.7),
