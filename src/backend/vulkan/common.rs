@@ -1421,6 +1421,7 @@ pub struct PipelineBuilder {
     depth_bias: Option<(f32, f32)>,
     dynamic_viewport: bool,
     samples: vk::SampleCountFlags,
+    blend_factors: Option<(vk::BlendFactor, vk::BlendFactor)>,
 }
 
 impl PipelineBuilder {
@@ -1466,12 +1467,20 @@ impl PipelineBuilder {
             depth_bias: None,
             dynamic_viewport: false,
             samples: vk::SampleCountFlags::TYPE_1,
+            blend_factors: None,
         })
     }
 
     /// MSAA sample count (must match the render pass attachments).
     pub fn with_samples(mut self, samples: vk::SampleCountFlags) -> Self {
         self.samples = samples;
+        self
+    }
+
+    /// Custom color blend factors (src, dst); alpha uses (One, OneMinusSrcAlpha).
+    pub fn with_blend_factors(mut self, src: vk::BlendFactor, dst: vk::BlendFactor) -> Self {
+        self.with_alpha_blending = true;
+        self.blend_factors = Some((src, dst));
         self
     }
 
@@ -1621,11 +1630,15 @@ impl PipelineBuilder {
                 .rasterization_samples(self.samples);
             
             let color_blend_attachment = if self.with_alpha_blending {
+                let (src, dst) = self.blend_factors.unwrap_or((
+                    vk::BlendFactor::SRC_ALPHA,
+                    vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+                ));
                 vk::PipelineColorBlendAttachmentState::default()
                     .color_write_mask(vk::ColorComponentFlags::RGBA)
                     .blend_enable(true)
-                    .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                    .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    .src_color_blend_factor(src)
+                    .dst_color_blend_factor(dst)
                     .color_blend_op(vk::BlendOp::ADD)
                     .src_alpha_blend_factor(vk::BlendFactor::ONE)
                     .dst_alpha_blend_factor(vk::BlendFactor::ZERO)

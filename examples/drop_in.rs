@@ -103,6 +103,27 @@ fn setup(
             ..default()
         })),
     ));
+    // One sphere per transparent alpha mode.
+    let sphere = meshes.add(Sphere::new(0.4));
+    for (i, (mode, color)) in [
+        (AlphaMode::Blend, Color::srgba(0.2, 0.4, 1.0, 0.5)),
+        (AlphaMode::Premultiplied, Color::srgba(0.2, 1.0, 0.4, 0.5)),
+        (AlphaMode::Add, Color::srgba(1.0, 0.8, 0.2, 0.6)),
+        (AlphaMode::Multiply, Color::srgba(0.9, 0.3, 0.3, 0.7)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        commands.spawn((
+            Mesh3d(sphere.clone()),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                base_color: color,
+                alpha_mode: mode,
+                ..default()
+            })),
+            Transform::from_xyz(-2.25 + i as f32 * 1.5, 0.5, 2.0),
+        ));
+    }
 }
 
 fn rotate(mut q: Query<&mut Transform, With<Spin>>, time: Res<Time>) {

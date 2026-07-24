@@ -15,7 +15,8 @@ uniform sampler2D aoMap;
 uniform sampler2D emissiveMap;
 
 // tex flags bits: 1 = mr, 2 = normal, 4 = ao, 8 = emissive
-// alpha mode: 0 = opaque, 1 = mask (cutoff in u_emissive.w), 2 = blend
+// alpha mode: 0 opaque, 1 mask (cutoff in u_emissive.w), 2 blend,
+//             3 premultiplied, 4 additive, 5 multiply
 uniform vec4 u_albedo;     // rgba factor
 uniform vec4 u_emissive;   // rgb emissive, w = alpha cutoff
 uniform vec4 u_rmur;       // roughness, metallic, unlit, reflectance
@@ -68,8 +69,8 @@ void main() {
     if (alphaMode == 1 && base.a < u_emissive.w) {
         discard;
     }
-    // Bevy: Opaque/Mask write alpha 1; only Blend keeps base alpha.
-    float outA = (alphaMode == 2) ? base.a : 1.0;
+    // Bevy: Opaque/Mask write alpha 1; transparent modes keep base alpha.
+    float outA = (alphaMode >= 2) ? base.a : 1.0;
 
     float perceptualRoughness = u_rmur.x;
     float metallic = u_rmur.y;
@@ -105,7 +106,13 @@ void main() {
     }
 
     if (unlit > 0.5) {
-        outColor = vec4(tonemap_display(base.rgb), outA);
+        vec3 uc = tonemap_display(base.rgb);
+        // Bevy additive: rgb premultiplied by alpha, alpha 0 (dst keeps full weight).
+        if (alphaMode == 4) {
+            uc *= outA;
+            outA = 0.0;
+        }
+        outColor = vec4(uc, outA);
         return;
     }
 
@@ -150,5 +157,10 @@ void main() {
     // Bevy: emissive scaled by output alpha, exposure applied to the total.
     color += emissive * outA;
     color = tonemap_display(color * frame.ambient_exposure.w);
+    // Bevy additive: rgb premultiplied by alpha, alpha 0 (dst keeps full weight).
+    if (alphaMode == 4) {
+        color *= outA;
+        outA = 0.0;
+    }
     outColor = vec4(color, outA);
 }

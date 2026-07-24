@@ -93,21 +93,17 @@ struct MaterialPush {
     flags_mode: [f32; 4],
 }
 
-const ALPHA_OPAQUE: f32 = 0.0;
-const ALPHA_MASK: f32 = 1.0;
-const ALPHA_BLEND: f32 = 2.0;
-
 impl MaterialPush {
     fn new(mat: &ResolvedMat) -> Self {
         let flags = (mat.mr_id.is_some() as u32)
             | ((mat.normal_id.is_some() as u32) << 1)
             | ((mat.ao_id.is_some() as u32) << 2)
             | ((mat.emissive_id.is_some() as u32) << 3);
-        let (mode, cutoff) = match mat.alpha {
-            AlphaKind::Opaque => (ALPHA_OPAQUE, 0.0),
-            AlphaKind::Mask(c) => (ALPHA_MASK, c),
-            AlphaKind::Blend => (ALPHA_BLEND, 0.0),
+        let cutoff = match mat.alpha {
+            AlphaKind::Mask(c) => c,
+            _ => 0.0,
         };
+        let mode = mat.alpha.shader_mode();
         Self {
             albedo: mat.albedo,
             emissive: [mat.emissive[0], mat.emissive[1], mat.emissive[2], cutoff],
@@ -142,6 +138,38 @@ pub enum AlphaKind {
     Opaque,
     Mask(f32),
     Blend,
+    Premultiplied,
+    Add,
+    Multiply,
+}
+
+impl AlphaKind {
+    /// Transparent modes: sorted back-to-front, depth write off.
+    fn is_transparent(&self) -> bool {
+        !matches!(self, AlphaKind::Opaque | AlphaKind::Mask(_))
+    }
+
+    /// Blend-state class: 0 opaque, 1 alpha, 2 premultiplied/additive, 3 multiply.
+    fn blend_class(&self) -> usize {
+        match self {
+            AlphaKind::Opaque | AlphaKind::Mask(_) => 0,
+            AlphaKind::Blend => 1,
+            AlphaKind::Premultiplied | AlphaKind::Add => 2,
+            AlphaKind::Multiply => 3,
+        }
+    }
+
+    /// Shader alpha-mode constant (scene.frag).
+    fn shader_mode(&self) -> f32 {
+        match self {
+            AlphaKind::Opaque => 0.0,
+            AlphaKind::Mask(_) => 1.0,
+            AlphaKind::Blend => 2.0,
+            AlphaKind::Premultiplied => 3.0,
+            AlphaKind::Add => 4.0,
+            AlphaKind::Multiply => 5.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +241,9 @@ impl GroupKey {
             AlphaKind::Opaque => (0u8, 0u32),
             AlphaKind::Mask(c) => (1, c.to_bits()),
             AlphaKind::Blend => (2, 0),
+            AlphaKind::Premultiplied => (3, 0),
+            AlphaKind::Add => (4, 0),
+            AlphaKind::Multiply => (5, 0),
         };
         Self {
             mesh,
@@ -614,7 +645,7 @@ pub fn flo_render_scene(
         let id = mesh3d.0.id();
         let model = tf.to_matrix();
         let is_dynamic = dynamic.is_some() || skinned.is_some();
-        let is_blend = mat.alpha == AlphaKind::Blend;
+        let is_blend = mat.alpha.is_transparent();
 
         if is_dynamic {
             let Some(local_mesh) = mesh_data_from_bevy(bevy_mesh) else {
@@ -960,7 +991,10 @@ fn resolve_material(
         alpha: match m.alpha_mode {
             AlphaMode::Opaque => AlphaKind::Opaque,
             AlphaMode::Mask(c) => AlphaKind::Mask(c),
-            // Premultiplied/Add/Multiply/AlphaToCoverage approximated as Blend.
+            AlphaMode::Premultiplied => AlphaKind::Premultiplied,
+            AlphaMode::Add => AlphaKind::Add,
+            AlphaMode::Multiply => AlphaKind::Multiply,
+            // AlphaToCoverage approximated as Blend.
             _ => AlphaKind::Blend,
         },
         roughness: m.perceptual_roughness.clamp(0.089, 1.0),
@@ -1762,8 +1796,9 @@ struct VulkanScene {
     targets: SceneTargets,
     shadow: VulkanShadow,
     shadow_spot: VulkanShadow,
-    // (pipeline, layout) variants: [opaque|blend] x [cull|nocull] + lines
-    pipe_tri: [(vk::Pipeline, vk::PipelineLayout); 4],
+    // (pipeline, layout): blend class {opaque, alpha, premult/add, multiply}
+    // × [cull|nocull] + lines
+    pipe_tri: [(vk::Pipeline, vk::PipelineLayout); 8],
     pipe_line: (vk::Pipeline, vk::PipelineLayout),
     descriptor_pool: vk::DescriptorPool,
     frame_set_layout: vk::DescriptorSetLayout,
@@ -1886,8 +1921,21 @@ impl VulkanScene {
         let mut vertex_attrs = MeshVertex::get_attribute_descriptions();
         vertex_attrs.extend(instance_attr_descs());
 
-        let build_tri = |blend: bool, cull: bool| {
-            PipelineBuilder::from_bytes(
+        // Blend factor classes match Bevy's AlphaMode → wgpu blend states.
+        let blend_factors = |class: usize| match class {
+            1 => Some((
+                vk::BlendFactor::SRC_ALPHA,
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            )),
+            2 => Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA)),
+            3 => Some((
+                vk::BlendFactor::DST_COLOR,
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            )),
+            _ => None,
+        };
+        let build_tri = |class: usize, cull: bool| {
+            let mut b = PipelineBuilder::from_bytes(
                 core.device.clone(),
                 SCENE_VERT_SPV.to_vec(),
                 SCENE_FRAG_SPV.to_vec(),
@@ -1899,10 +1947,9 @@ impl VulkanScene {
             .with_push_constants(vec![push])
             .with_descriptor_sets(vec![frame_set_layout, material_set_layout])
             .with_depth_test(true)
-            .with_depth_write(!blend)
+            .with_depth_write(class == 0)
             // Bevy uses reverse-Z infinite projections.
             .with_depth_compare(vk::CompareOp::GREATER_OR_EQUAL)
-            .with_alpha_blending(blend)
             .with_cull_mode(if cull {
                 vk::CullModeFlags::BACK
             } else {
@@ -1911,15 +1958,22 @@ impl VulkanScene {
             // Y-flip in the projection keeps Bevy CCW meshes CCW in Vulkan framebuffer space.
             .with_front_face(vk::FrontFace::COUNTER_CLOCKWISE)
             .with_dynamic_viewport()
-            .with_topology(vk::PrimitiveTopology::TRIANGLE_LIST)
-            .build()
+            .with_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            if let Some((src, dst)) = blend_factors(class) {
+                b = b.with_blend_factors(src, dst);
+            }
+            b.build()
         };
 
         let pipe_tri = [
-            build_tri(false, true)?,  // opaque, cull back
-            build_tri(false, false)?, // opaque, no cull
-            build_tri(true, true)?,   // blend, cull back
-            build_tri(true, false)?,  // blend, no cull
+            build_tri(0, true)?,
+            build_tri(0, false)?,
+            build_tri(1, true)?,
+            build_tri(1, false)?,
+            build_tri(2, true)?,
+            build_tri(2, false)?,
+            build_tri(3, true)?,
+            build_tri(3, false)?,
         ];
 
         let pipe_line = PipelineBuilder::from_bytes(
@@ -2410,14 +2464,9 @@ impl VulkanScene {
                 let (pipeline, layout) = match g.topology {
                     DrawTopology::Lines => self.pipe_line,
                     DrawTopology::Triangles => {
-                        let blend = g.mat.alpha == AlphaKind::Blend;
-                        let cull = g.mat.cull_back;
-                        self.pipe_tri[match (blend, cull) {
-                            (false, true) => 0,
-                            (false, false) => 1,
-                            (true, true) => 2,
-                            (true, false) => 3,
-                        }]
+                        let idx =
+                            g.mat.alpha.blend_class() * 2 + !g.mat.cull_back as usize;
+                        self.pipe_tri[idx]
                     }
                 };
 
@@ -3196,7 +3245,7 @@ impl OpenGlScene {
             gl.active_texture(glow::TEXTURE6);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_spot_tex));
 
-            let mut cur_blend = false;
+            let mut cur_class = 0usize;
             gl.disable(glow::BLEND);
             let mut cur_cull = false;
             gl.disable(glow::CULL_FACE);
@@ -3204,17 +3253,22 @@ impl OpenGlScene {
             gl.cull_face(glow::BACK);
 
             for (gi, g) in frame.groups.iter().enumerate() {
-                let blend = g.mat.alpha == AlphaKind::Blend;
-                if blend != cur_blend {
-                    if blend {
-                        gl.enable(glow::BLEND);
-                        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                        gl.depth_mask(false);
-                    } else {
+                let class = g.mat.alpha.blend_class();
+                if class != cur_class {
+                    if class == 0 {
                         gl.disable(glow::BLEND);
                         gl.depth_mask(true);
+                    } else {
+                        gl.enable(glow::BLEND);
+                        let (src, dst) = match class {
+                            2 => (glow::ONE, glow::ONE_MINUS_SRC_ALPHA),
+                            3 => (glow::DST_COLOR, glow::ONE_MINUS_SRC_ALPHA),
+                            _ => (glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA),
+                        };
+                        gl.blend_func(src, dst);
+                        gl.depth_mask(false);
                     }
-                    cur_blend = blend;
+                    cur_class = class;
                 }
                 let cull = g.mat.cull_back && g.topology == DrawTopology::Triangles;
                 if cull != cur_cull {
