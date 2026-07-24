@@ -1006,6 +1006,80 @@ impl VulkanCore {
         })
     }
     
+    /// Rebuild swapchain/depth/framebuffers after a window resize.
+    /// The render pass is kept (surface format is stable in practice).
+    pub fn recreate_swapchain(
+        &mut self,
+        preferred_extent: vk::Extent2D,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        unsafe {
+            self.device.device_wait_idle()?;
+            for &fb in &self.framebuffers {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for &view in &self.swapchain_image_views {
+                self.device.destroy_image_view(view, None);
+            }
+            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+        }
+        let with_depth = self.depth_image_view != vk::ImageView::null();
+        if with_depth {
+            unsafe {
+                self.device.destroy_image_view(self.depth_image_view, None);
+                self.device.destroy_image(self.depth_image, None);
+                self.device.free_memory(self.depth_image_memory, None);
+            }
+        }
+
+        let (swapchain, images, format, extent) = create_swapchain(
+            &self.instance,
+            &self.surface_loader,
+            self.surface,
+            self.physical_device,
+            &self.swapchain_loader,
+            &self.queue_family_indices,
+            preferred_extent,
+        )?;
+        self.swapchain = swapchain;
+        self.swapchain_format = format;
+        self.swapchain_extent = extent;
+        self.swapchain_image_views = create_image_views(&self.device, &images, format)?;
+
+        if with_depth {
+            let (di, dm, dv) =
+                create_depth_resources(&self.instance, &self.device, self.physical_device, extent)?;
+            self.depth_image = di;
+            self.depth_image_memory = dm;
+            self.depth_image_view = dv;
+        }
+        self.framebuffers = if with_depth {
+            create_framebuffers(
+                &self.device,
+                &self.swapchain_image_views,
+                self.depth_image_view,
+                self.render_pass,
+                extent,
+            )?
+        } else {
+            create_framebuffers_no_depth(
+                &self.device,
+                &self.swapchain_image_views,
+                self.render_pass,
+                extent,
+            )?
+        };
+        if images.len() != self.swapchain_images.len() {
+            unsafe {
+                self.device
+                    .free_command_buffers(self.command_pool, &self.command_buffers);
+            }
+            self.command_buffers =
+                create_command_buffers(&self.device, self.command_pool, images.len())?;
+        }
+        self.swapchain_images = images;
+        Ok(())
+    }
+
     pub fn begin_frame(&mut self) -> Result<u32, Box<dyn std::error::Error>> {
         unsafe {
             self.device.wait_for_fences(
@@ -1345,6 +1419,7 @@ pub struct PipelineBuilder {
     color_attachment_count: u32,
     /// (constant, slope) rasterizer depth bias — shadow passes.
     depth_bias: Option<(f32, f32)>,
+    dynamic_viewport: bool,
 }
 
 impl PipelineBuilder {
@@ -1388,6 +1463,7 @@ impl PipelineBuilder {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             color_attachment_count: 1,
             depth_bias: None,
+            dynamic_viewport: false,
         })
     }
 
@@ -1400,6 +1476,13 @@ impl PipelineBuilder {
     /// Rasterizer depth bias (constant, slope) for shadow passes.
     pub fn with_depth_bias(mut self, constant: f32, slope: f32) -> Self {
         self.depth_bias = Some((constant, slope));
+        self
+    }
+
+    /// Viewport/scissor become dynamic state (survives window resize);
+    /// the caller must record cmd_set_viewport/cmd_set_scissor.
+    pub fn with_dynamic_viewport(mut self) -> Self {
+        self.dynamic_viewport = true;
         self
     }
 
@@ -1567,7 +1650,11 @@ impl PipelineBuilder {
             
             let pipeline_layout = self.device.create_pipeline_layout(&pipeline_layout_info, None)?;
             
-            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic_state_info =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+            let mut pipeline_info = vk::GraphicsPipelineCreateInfo::default()
                 .stages(&shader_stages)
                 .vertex_input_state(&vertex_input_info)
                 .input_assembly_state(&input_assembly)
@@ -1579,6 +1666,9 @@ impl PipelineBuilder {
                 .layout(pipeline_layout)
                 .render_pass(self.render_pass)
                 .subpass(0);
+            if self.dynamic_viewport {
+                pipeline_info = pipeline_info.dynamic_state(&dynamic_state_info);
+            }
             
             let pipelines = self.device.create_graphics_pipelines(
                 vk::PipelineCache::null(),

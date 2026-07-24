@@ -179,6 +179,8 @@ pub struct DrawGroup {
 pub struct ExtractedFrame {
     pub frame: FrameData,
     pub clear_color: [f32; 4],
+    /// Physical window size this frame (drives swapchain/viewport resize).
+    pub viewport: (u32, u32),
     /// Run the directional shadow pass this frame.
     pub has_shadow: bool,
     /// Opaque/mask groups first (instanced), then blend back-to-front.
@@ -461,11 +463,11 @@ pub fn flo_render_scene(
     let Ok(window) = windows.single() else {
         return;
     };
-    let aspect = {
-        let w = window.physical_width().max(1) as f32;
-        let h = window.physical_height().max(1) as f32;
-        w / h
-    };
+    if window.physical_width() == 0 || window.physical_height() == 0 {
+        return; // minimized
+    }
+    let viewport = (window.physical_width(), window.physical_height());
+    let aspect = viewport.0 as f32 / viewport.1 as f32;
 
     // Active camera with the lowest order (Bevy draws ascending order).
     let n_active = cameras.iter().filter(|(cam, ..)| cam.is_active).count();
@@ -483,6 +485,7 @@ pub fn flo_render_scene(
         renderer.render_extracted(&ExtractedFrame {
             frame: empty_frame(),
             clear_color: resolve_clear_color(None, clear_color.as_deref()),
+            viewport,
             has_shadow: false,
             groups: Vec::new(),
             egui: egui_paint,
@@ -656,6 +659,7 @@ pub fn flo_render_scene(
     renderer.render_extracted(&ExtractedFrame {
         frame,
         clear_color: resolve_clear_color(Some(camera), clear_color.as_deref()),
+        viewport,
         has_shadow: shadow.is_some(),
         groups,
         egui: egui_paint,
@@ -1518,6 +1522,7 @@ impl VulkanScene {
             })
             // Y-flip in the projection keeps Bevy CCW meshes CCW in Vulkan framebuffer space.
             .with_front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .with_dynamic_viewport()
             .with_topology(vk::PrimitiveTopology::TRIANGLE_LIST)
             .build()
         };
@@ -1543,6 +1548,7 @@ impl VulkanScene {
         .with_depth_compare(vk::CompareOp::GREATER_OR_EQUAL)
         .with_cull_mode(vk::CullModeFlags::NONE)
         .with_front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .with_dynamic_viewport()
         .with_topology(vk::PrimitiveTopology::LINE_LIST)
         .build()?;
 
@@ -1752,6 +1758,22 @@ impl VulkanScene {
     }
 
     fn draw(&mut self, frame: &ExtractedFrame, mesh_cache: &HashMap<AssetId<Mesh>, MeshData>) {
+        // Window resized: rebuild swapchain-sized resources.
+        let want = vk::Extent2D {
+            width: frame.viewport.0,
+            height: frame.viewport.1,
+        };
+        if want.width > 0
+            && want.height > 0
+            && (want.width != self.core.swapchain_extent.width
+                || want.height != self.core.swapchain_extent.height)
+        {
+            if let Err(e) = self.core.recreate_swapchain(want) {
+                eprintln!("flo vulkan resize: {e}");
+                return;
+            }
+        }
+
         // Upload static meshes on first sight.
         for g in &frame.groups {
             if let GroupSource::Static { mesh, .. } = &g.source {
@@ -1972,6 +1994,22 @@ impl VulkanScene {
             self.core
                 .device
                 .cmd_begin_render_pass(cb, &rp_info, vk::SubpassContents::INLINE);
+
+            // Scene pipelines use dynamic viewport/scissor (resize-proof).
+            let vp = vk::Viewport::default()
+                .width(self.core.swapchain_extent.width as f32)
+                .height(self.core.swapchain_extent.height as f32)
+                .min_depth(0.0)
+                .max_depth(1.0);
+            self.core.device.cmd_set_viewport(cb, 0, &[vp]);
+            self.core.device.cmd_set_scissor(
+                cb,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: self.core.swapchain_extent,
+                }],
+            );
 
             let mut last_pipeline = vk::Pipeline::null();
             for (gi, g) in frame.groups.iter().enumerate() {
@@ -2412,6 +2450,14 @@ impl OpenGlScene {
         if let Err(e) = self.ctx.make_current() {
             eprintln!("flo opengl make_current: {e}");
             return;
+        }
+        if frame.viewport.0 > 0
+            && frame.viewport.1 > 0
+            && frame.viewport != (self.width, self.height)
+        {
+            self.ctx.resize(frame.viewport.0, frame.viewport.1);
+            self.width = frame.viewport.0;
+            self.height = frame.viewport.1;
         }
         for g in &frame.groups {
             if let GroupSource::Static { mesh, .. } = &g.source {

@@ -27,8 +27,30 @@ fn main() {
         .add_plugins(FloRenderPlugin::default());
     }
     app.add_systems(Startup, setup)
-        .add_systems(Update, rotate)
-        .run();
+        .add_systems(Update, rotate);
+    // RESIZE_TEST=1: change the window size at runtime (exercises swapchain
+    // recreation / GL surface resize).
+    if std::env::var("RESIZE_TEST").is_ok_and(|v| v == "1") {
+        app.add_systems(Update, resize_test);
+    }
+    app.run();
+}
+
+fn resize_test(mut windows: Query<&mut Window>, time: Res<Time>) {
+    let Ok(mut window) = windows.single_mut() else {
+        return;
+    };
+    let t = time.elapsed_secs();
+    let target = if t > 6.0 {
+        (1600.0, 900.0)
+    } else if t > 3.0 {
+        (800.0, 500.0)
+    } else {
+        (1280.0, 720.0)
+    };
+    if window.resolution.width() != target.0 {
+        window.resolution.set(target.0, target.1);
+    }
 }
 
 #[derive(Component)]
