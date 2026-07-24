@@ -610,7 +610,9 @@ pub fn flo_render_scene(
         Option<&bevy::camera::primitives::Aabb>,
         Option<&bevy::camera::visibility::NoFrustumCulling>,
         Option<&bevy::camera::visibility::RenderLayers>,
+        Option<&bevy::mesh::morph::MeshMorphWeights>,
     )>,
+    morph_weights: Query<&bevy::mesh::morph::MorphWeights>,
     mesh_assets: Res<Assets<Mesh>>,
     materials: Res<Assets<StandardMaterial>>,
     images: Res<Assets<Image>>,
@@ -812,7 +814,7 @@ pub fn flo_render_scene(
     let default_layers = bevy::camera::visibility::RenderLayers::default();
     let cam_layers = cam_layers.unwrap_or(&default_layers);
 
-    for (mesh3d, tf, vis, mat3d, flo_surf, dynamic, skinned, no_cast, no_recv, aabb, no_cull, layers) in
+    for (mesh3d, tf, vis, mat3d, flo_surf, dynamic, skinned, no_cast, no_recv, aabb, no_cull, layers, morph) in
         mesh_q.iter()
     {
         if let Some(v) = vis {
@@ -857,7 +859,19 @@ pub fn flo_render_scene(
 
         let id = mesh3d.0.id();
         let model = tf.to_matrix();
-        let is_dynamic = dynamic.is_some() || skinned.is_some();
+        // Morph targets (blendshapes) → CPU dynamic path, applied before skinning.
+        let morph_deltas = morph
+            .filter(|_| bevy_mesh.morph_targets().is_some())
+            .and_then(|mw| {
+                let weights: Vec<f32> = match mw {
+                    bevy::mesh::morph::MeshMorphWeights::Value { weights } => weights.clone(),
+                    bevy::mesh::morph::MeshMorphWeights::Reference(e) => {
+                        morph_weights.get(*e).ok()?.weights().to_vec()
+                    }
+                };
+                (weights.iter().any(|&w| w != 0.0)).then_some(weights)
+            });
+        let is_dynamic = dynamic.is_some() || skinned.is_some() || morph_deltas.is_some();
         let is_blend = mat.alpha.is_transparent();
 
         // In-frustum for the main pass? (shadow passes ignore this).
@@ -881,8 +895,12 @@ pub fn flo_render_scene(
             };
             let joint_mats =
                 skinned.and_then(|s| build_joint_matrices(s, &joint_tf, &inverse_bindposes));
+            let morph_arg = morph_deltas
+                .as_ref()
+                .zip(bevy_mesh.morph_targets())
+                .map(|(w, d)| (w.as_slice(), d.as_slice()));
             let (vertices, indices) =
-                transform_mesh(&local_mesh, model, joint_mats.as_deref(), bevy_mesh);
+                transform_mesh(&local_mesh, model, joint_mats.as_deref(), bevy_mesh, morph_arg);
             let group = DrawGroup {
                 topology,
                 mat,
@@ -1400,19 +1418,39 @@ fn transform_mesh(
     model: Mat4,
     joint_mats: Option<&[Mat4]>,
     bevy_mesh: &Mesh,
+    // (weights, target-major morph deltas: `deltas[t * vertex_count + v]`)
+    morph: Option<(&[f32], &[bevy::mesh::morph::MorphAttributes])>,
 ) -> (Vec<Vertex>, Vec<u32>) {
-    let mut vertices = Vec::with_capacity(local_mesh.vertices.len());
+    let vcount = local_mesh.vertices.len();
+    let mut vertices = Vec::with_capacity(vcount);
     for (i, v) in local_mesh.vertices.iter().enumerate() {
+        // Morph targets displace the base vertex before skinning (glTF order).
+        let mut base = *v;
+        if let Some((weights, deltas)) = morph {
+            let mut p = Vec3::from_array(v.position);
+            let mut nrm = Vec3::from_array(v.normal);
+            for (t, &w) in weights.iter().enumerate() {
+                if w == 0.0 {
+                    continue;
+                }
+                if let Some(d) = deltas.get(t * vcount + i) {
+                    p += Vec3::new(d.position.x, d.position.y, d.position.z) * w;
+                    nrm += Vec3::new(d.normal.x, d.normal.y, d.normal.z) * w;
+                }
+            }
+            base.position = p.to_array();
+            base.normal = nrm.normalize_or_zero().to_array();
+        }
         let (world_pos, world_n) = if let Some(joints) = joint_mats {
             if let Some((ji, jw)) = skin_attrs_at(bevy_mesh, i) {
-                skin_transform(v, joints, ji, jw)
+                skin_transform(&base, joints, ji, jw)
             } else {
-                transform_vertex(v, model)
+                transform_vertex(&base, model)
             }
         } else {
-            transform_vertex(v, model)
+            transform_vertex(&base, model)
         };
-        let mut out = *v;
+        let mut out = base;
         out.position = world_pos.to_array();
         out.normal = world_n.to_array();
         let t = Vec3::from_array([v.tangent[0], v.tangent[1], v.tangent[2]]);

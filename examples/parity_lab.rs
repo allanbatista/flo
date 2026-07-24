@@ -263,6 +263,42 @@ fn setup(
     ground(&mut commands, &mut meshes, &mut materials);
 
     match scene.as_str() {
+        "morph" => {
+            use bevy::mesh::morph::{MeshMorphWeights, MorphAttributes};
+            use bevy::render::mesh::VertexAttributeValues;
+            // A cube whose top face bulges up via one morph target (weight 0.7).
+            let mut cube = Cuboid::default().mesh().build();
+            let positions =
+                if let Some(VertexAttributeValues::Float32x3(p)) =
+                    cube.attribute(Mesh::ATTRIBUTE_POSITION)
+                {
+                    p.clone()
+                } else {
+                    Vec::new()
+                };
+            // Delta per vertex: push top vertices (+Y) up and out.
+            let target: Vec<MorphAttributes> = positions
+                .iter()
+                .map(|p| {
+                    let d = if p[1] > 0.0 {
+                        Vec3::new(p[0] * 0.6, 1.0, p[2] * 0.6)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    MorphAttributes::new(d, Vec3::ZERO, Vec3::ZERO)
+                })
+                .collect();
+            cube.set_morph_targets(target);
+            commands.spawn((
+                Mesh3d(meshes.add(cube)),
+                MeshMorphWeights::Value { weights: vec![0.7] },
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.75, 0.5, 0.4),
+                    ..default()
+                })),
+                Transform::from_xyz(0.0, 0.5, 0.0),
+            ));
+        }
         "shadow_point" => {
             // A point light in the middle casting cube shadows onto a floor and
             // surrounding boxes. (Overrides the shared directional key light.)
