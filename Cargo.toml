@@ -16,6 +16,10 @@ vulkan = ["dep:ash", "dep:ash-window", "dep:egui-ash-renderer"]
 opengl = ["dep:glow", "dep:glutin", "dep:egui_glow"]
 
 [[example]]
+name = "parity_lab"
+path = "examples/parity_lab.rs"
+
+[[example]]
 name = "drop_in"
 path = "examples/drop_in.rs"
 
