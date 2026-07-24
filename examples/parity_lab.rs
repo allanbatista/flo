@@ -263,6 +263,29 @@ fn setup(
     ground(&mut commands, &mut meshes, &mut materials);
 
     match scene.as_str() {
+        "material" => {
+            use bevy::math::Affine2;
+            // Left: UV-tiled texture (3×3). Right: emissive material.
+            let tex = make_bc1(&mut images);
+            commands.spawn((
+                Mesh3d(meshes.add(Cuboid::default())),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color_texture: Some(tex),
+                    uv_transform: Affine2::from_scale(Vec2::splat(3.0)),
+                    ..default()
+                })),
+                Transform::from_xyz(-1.6, 0.6, 1.0),
+            ));
+            commands.spawn((
+                Mesh3d(meshes.add(Sphere::new(0.6))),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.1, 0.1, 0.1),
+                    emissive: LinearRgba::new(0.9, 0.2, 0.05, 1.0) * 4.0,
+                    ..default()
+                })),
+                Transform::from_xyz(1.6, 0.6, 1.0),
+            ));
+        }
         "morph" => {
             use bevy::mesh::morph::{MeshMorphWeights, MorphAttributes};
             use bevy::render::mesh::VertexAttributeValues;

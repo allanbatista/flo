@@ -112,6 +112,10 @@ struct MaterialPush {
     rmur: [f32; 4],
     /// x = tex flags (1 mr, 2 normal, 4 ao, 8 emissive), y = alpha mode, z = double_sided
     flags_mode: [f32; 4],
+    /// Affine2 UV transform matrix (x_axis.xy, y_axis.xy)
+    uv_xform: [f32; 4],
+    /// x,y = UV translation; z = emissive exposure weight
+    uv_extra: [f32; 4],
 }
 
 impl MaterialPush {
@@ -140,6 +144,8 @@ impl MaterialPush {
                 if mat.double_sided { 1.0 } else { 0.0 },
                 if mat.receive_shadows { 1.0 } else { 0.0 },
             ],
+            uv_xform: mat.uv_xform,
+            uv_extra: [mat.uv_offset[0], mat.uv_offset[1], mat.emissive_weight, 0.0],
         }
     }
 }
@@ -197,6 +203,11 @@ impl AlphaKind {
 pub struct ResolvedMat {
     pub albedo: [f32; 4],
     pub emissive: [f32; 3],
+    /// 0 = emissive display-referred (Bevy default); 1 = scaled by exposure.
+    pub emissive_weight: f32,
+    /// Affine2 UV transform: [x_axis.xy, y_axis.xy] + translation.
+    pub uv_xform: [f32; 4],
+    pub uv_offset: [f32; 2],
     pub alpha: AlphaKind,
     pub roughness: f32,
     pub metallic: f32,
@@ -265,6 +276,8 @@ struct GroupKey {
     /// unlit | double_sided<<1 | cull_back<<2
     bits: u8,
     tex: [Option<AssetId<Image>>; 5],
+    uv: [u32; 6],
+    emissive_weight: u32,
 }
 
 impl GroupKey {
@@ -294,6 +307,15 @@ impl GroupKey {
                 | ((m.cast_shadows as u8) << 3)
                 | ((m.receive_shadows as u8) << 4),
             tex: [m.base_id, m.mr_id, m.normal_id, m.ao_id, m.emissive_id],
+            uv: [
+                m.uv_xform[0].to_bits(),
+                m.uv_xform[1].to_bits(),
+                m.uv_xform[2].to_bits(),
+                m.uv_xform[3].to_bits(),
+                m.uv_offset[0].to_bits(),
+                m.uv_offset[1].to_bits(),
+            ],
+            emissive_weight: m.emissive_weight.to_bits(),
         }
     }
 }
@@ -1362,6 +1384,9 @@ fn resolve_material(
         return Some(ResolvedMat {
             albedo: surf.color,
             emissive: [0.0; 3],
+            emissive_weight: 0.0,
+            uv_xform: [1.0, 0.0, 0.0, 1.0],
+            uv_offset: [0.0, 0.0],
             alpha: if surf.color[3] < 1.0 {
                 AlphaKind::Blend
             } else {
@@ -1385,9 +1410,13 @@ fn resolve_material(
     let m = materials.get(&mat3d?.0)?;
     let c = m.base_color.to_linear();
     let e = m.emissive;
+    let uv = m.uv_transform; // Affine2
     Some(ResolvedMat {
         albedo: [c.red, c.green, c.blue, c.alpha],
         emissive: [e.red, e.green, e.blue],
+        emissive_weight: m.emissive_exposure_weight,
+        uv_xform: [uv.matrix2.x_axis.x, uv.matrix2.x_axis.y, uv.matrix2.y_axis.x, uv.matrix2.y_axis.y],
+        uv_offset: [uv.translation.x, uv.translation.y],
         alpha: match m.alpha_mode {
             AlphaMode::Opaque => AlphaKind::Opaque,
             AlphaMode::Mask(c) => AlphaKind::Mask(c),
@@ -3375,6 +3404,8 @@ struct GlUniforms {
     emissive: Option<glow::UniformLocation>,
     rmur: Option<glow::UniformLocation>,
     flags_mode: Option<glow::UniformLocation>,
+    uv_xform: Option<glow::UniformLocation>,
+    uv_extra: Option<glow::UniformLocation>,
 }
 
 /// MSAA color+depth renderbuffers resolved to the default framebuffer.
@@ -3744,6 +3775,8 @@ impl OpenGlScene {
                 emissive: gl.get_uniform_location(program, "u_emissive"),
                 rmur: gl.get_uniform_location(program, "u_rmur"),
                 flags_mode: gl.get_uniform_location(program, "u_flags_mode"),
+                uv_xform: gl.get_uniform_location(program, "u_uv_xform"),
+                uv_extra: gl.get_uniform_location(program, "u_uv_extra"),
             };
 
             let instance_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
@@ -4108,6 +4141,12 @@ impl OpenGlScene {
                 }
                 if let Some(u) = &self.uniforms.flags_mode {
                     gl.uniform_4_f32_slice(Some(u), &push.flags_mode);
+                }
+                if let Some(u) = &self.uniforms.uv_xform {
+                    gl.uniform_4_f32_slice(Some(u), &push.uv_xform);
+                }
+                if let Some(u) = &self.uniforms.uv_extra {
+                    gl.uniform_4_f32_slice(Some(u), &push.uv_extra);
                 }
 
                 let ids = [

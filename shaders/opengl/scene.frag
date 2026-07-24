@@ -25,6 +25,8 @@ uniform vec4 u_albedo;     // rgba factor
 uniform vec4 u_emissive;   // rgb emissive, w = alpha cutoff
 uniform vec4 u_rmur;       // roughness, metallic, unlit, reflectance
 uniform vec4 u_flags_mode; // x = tex flags, y = alpha mode, z = double_sided
+uniform vec4 u_uv_xform;   // Affine2 matrix2 (x_axis.xy, y_axis.xy)
+uniform vec4 u_uv_extra;   // xy = UV translation, z = emissive exposure weight
 
 in vec3 vPos;
 in vec3 vN;
@@ -38,6 +40,10 @@ vec3 perturb_normal(vec3 N, vec3 T, float signBit, vec3 mapN) {
     vec3 B = cross(N, T) * signBit;
     mat3 TBN = mat3(normalize(T), normalize(B), normalize(N));
     return normalize(TBN * mapN);
+}
+
+vec2 xform_uv(vec2 uv) {
+    return u_uv_xform.xy * uv.x + u_uv_xform.zw * uv.y + u_uv_extra.xy;
 }
 
 // PCF 3x3 shadow lookup into cascade column `col` of an `n`-wide atlas.
@@ -89,7 +95,8 @@ float shadow_point(vec3 worldPos, vec3 N) {
 }
 
 void main() {
-    vec4 base = texture(baseMap, vUV) * u_albedo * vColor;
+    vec2 uv = xform_uv(vUV);
+    vec4 base = texture(baseMap, uv) * u_albedo * vColor;
 
     int flags = int(u_flags_mode.x + 0.5);
     int alphaMode = int(u_flags_mode.y + 0.5);
@@ -105,14 +112,14 @@ void main() {
     float reflectance = u_rmur.w;
 
     if ((flags & 1) != 0) {
-        vec3 mr = texture(mrMap, vUV).rgb;
+        vec3 mr = texture(mrMap, uv).rgb;
         perceptualRoughness = clamp(mr.g * u_rmur.x, 0.089, 1.0);
         metallic = clamp(mr.b * u_rmur.y, 0.0, 1.0);
     }
 
     float ao = 1.0;
     if ((flags & 4) != 0) {
-        ao = texture(aoMap, vUV).r;
+        ao = texture(aoMap, uv).r;
     }
 
     vec3 N = normalize(vN);
@@ -121,7 +128,7 @@ void main() {
         N = -N;
     }
     if ((flags & 2) != 0) {
-        vec3 mapN = texture(normalMap, vUV).xyz * 2.0 - 1.0;
+        vec3 mapN = texture(normalMap, uv).xyz * 2.0 - 1.0;
         vec3 T = normalize(vT.xyz);
         T = normalize(T - N * dot(N, T));
         N = perturb_normal(N, T, vT.w, mapN);
@@ -129,7 +136,7 @@ void main() {
 
     vec3 emissive = u_emissive.rgb;
     if ((flags & 8) != 0) {
-        emissive *= texture(emissiveMap, vUV).rgb;
+        emissive *= texture(emissiveMap, uv).rgb;
     }
 
     if (unlit > 0.5) {
@@ -188,8 +195,9 @@ void main() {
 
     // Bevy: emissive scaled by output alpha, exposure applied to the total,
     // fog after exposure and before tonemapping.
-    color += emissive * outA;
-    color *= frame.ambient_exposure.w;
+    float exposure = frame.ambient_exposure.w;
+    color *= exposure;
+    color += emissive * outA * mix(1.0, exposure, u_uv_extra.z);
     color = apply_distance_fog(color, vPos, -V, fogDirToLight);
     color = tonemap_display(color, int(frame.tonemap.x + 0.5), frame.tonemap.y);
     // Bevy additive: rgb premultiplied by alpha, alpha 0 (dst keeps full weight).
