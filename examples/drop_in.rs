@@ -5,6 +5,7 @@
 //! Reference render with Bevy's own wgpu path: BACKEND=bevy
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::settings::WgpuSettings;
 use bevy::render::RenderPlugin;
@@ -61,12 +62,20 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    commands.spawn((
+    let mut cam = commands.spawn((
         Camera3d::default(),
         // Flo tonemaps with ACES fitted; align the Bevy reference path.
         Tonemapping::AcesFitted,
         Transform::from_xyz(0.0, 2.5, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    // FOG_TEST=1: exponential distance fog.
+    if std::env::var("FOG_TEST").is_ok_and(|v| v == "1") {
+        cam.insert(DistanceFog {
+            color: Color::srgb(0.6, 0.65, 0.7),
+            falloff: FogFalloff::Exponential { density: 0.12 },
+            ..default()
+        });
+    }
     commands.spawn((
         DirectionalLight {
             illuminance: 10_000.0,

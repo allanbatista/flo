@@ -77,6 +77,11 @@ pub struct FrameData {
     /// x = shadow enabled, y = texel size, z = depth bias, w = normal bias
     pub shadow_params: [f32; 4],
     pub spot_shadow_params: [f32; 4],
+    /// rgb linear, w = mode (0 off, 1 linear, 2 exp, 3 exp2, 4 atmospheric)
+    pub fog_color: [f32; 4],
+    pub fog_params: [f32; 4],
+    pub fog_inscatter: [f32; 4],
+    pub fog_dir_color: [f32; 4],
     pub lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -465,6 +470,8 @@ pub fn flo_render_scene(
             &GlobalTransform,
             Option<&Projection>,
             Option<&Exposure>,
+            Option<&bevy::pbr::DistanceFog>,
+            Option<&bevy::light::AmbientLight>,
         ),
         With<Camera3d>,
     >,
@@ -530,7 +537,7 @@ pub fn flo_render_scene(
         .filter(|(cam, ..)| cam.is_active)
         .min_by_key(|(cam, ..)| cam.order);
 
-    let Some((camera, cam_tf, projection, exposure)) = active_cam else {
+    let Some((camera, cam_tf, projection, exposure, fog, cam_ambient)) = active_cam else {
         renderer.render_extracted(&ExtractedFrame {
             frame: empty_frame(),
             clear_color: resolve_clear_color(None, clear_color.as_deref()),
@@ -568,8 +575,15 @@ pub fn flo_render_scene(
     let (lights, n_lights, shadow, spot_shadow) =
         extract_lights(&dir_lights, &point_lights, &spot_lights, cam_tf, projection);
 
-    let amb = ambient.as_deref().cloned().unwrap_or_default();
-    let ac = amb.color.to_linear();
+    // Per-camera AmbientLight overrides the GlobalAmbientLight resource.
+    let (amb_color, amb_brightness) = match cam_ambient {
+        Some(a) => (a.color, a.brightness),
+        None => {
+            let g = ambient.as_deref().cloned().unwrap_or_default();
+            (g.color, g.brightness)
+        }
+    };
+    let ac = amb_color.to_linear();
 
     let shadow_params = |s: &Option<ShadowInfo>| {
         s.map(|s| {
@@ -586,19 +600,24 @@ pub fn flo_render_scene(
         s.map(|s| s.light_space.to_cols_array_2d())
             .unwrap_or_else(|| Mat4::IDENTITY.to_cols_array_2d())
     };
+    let (fog_color, fog_params, fog_inscatter, fog_dir_color) = extract_fog(fog);
     let frame = FrameData {
         view_proj: view_proj.to_cols_array_2d(),
         light_space: light_mat(&shadow),
         spot_light_space: light_mat(&spot_shadow),
         view_pos: [cam_pos.x, cam_pos.y, cam_pos.z, n_lights as f32],
         ambient_exposure: [
-            ac.red * amb.brightness,
-            ac.green * amb.brightness,
-            ac.blue * amb.brightness,
+            ac.red * amb_brightness,
+            ac.green * amb_brightness,
+            ac.blue * amb_brightness,
             exposure,
         ],
         shadow_params: shadow_params(&shadow),
         spot_shadow_params: shadow_params(&spot_shadow),
+        fog_color,
+        fog_params,
+        fog_inscatter,
+        fog_dir_color,
         lights,
     };
 
@@ -741,8 +760,46 @@ fn empty_frame() -> FrameData {
         ambient_exposure: [80.0, 80.0, 80.0, bevy_exposure_blender()],
         shadow_params: [0.0; 4],
         spot_shadow_params: [0.0; 4],
+        fog_color: [0.0; 4],
+        fog_params: [0.0; 4],
+        fog_inscatter: [0.0; 4],
+        fog_dir_color: [0.0; 4],
         lights: [GpuLight::zeroed(); MAX_LIGHTS],
     }
+}
+
+/// Bevy DistanceFog → frame UBO fields (color, params, inscatter, dir color).
+fn extract_fog(fog: Option<&bevy::pbr::DistanceFog>) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    use bevy::pbr::FogFalloff;
+    let Some(fog) = fog else {
+        return ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]);
+    };
+    let c = fog.color.to_linear();
+    let dc = fog.directional_light_color.to_linear();
+    let (mode, params, inscatter_xyz) = match fog.falloff {
+        FogFalloff::Linear { start, end } => (1.0, [start, end, 0.0, 0.0], [0.0; 3]),
+        FogFalloff::Exponential { density } => (2.0, [density, 0.0, 0.0, 0.0], [0.0; 3]),
+        FogFalloff::ExponentialSquared { density } => (3.0, [density, 0.0, 0.0, 0.0], [0.0; 3]),
+        FogFalloff::Atmospheric {
+            extinction,
+            inscattering,
+        } => (
+            4.0,
+            [extinction.x, extinction.y, extinction.z, 0.0],
+            [inscattering.x, inscattering.y, inscattering.z],
+        ),
+    };
+    (
+        [c.red, c.green, c.blue, mode],
+        params,
+        [
+            inscatter_xyz[0],
+            inscatter_xyz[1],
+            inscatter_xyz[2],
+            fog.directional_light_exponent,
+        ],
+        [dc.red, dc.green, dc.blue, 0.0],
+    )
 }
 
 fn resolve_clear_color(camera: Option<&Camera>, res: Option<&ClearColor>) -> [f32; 4] {

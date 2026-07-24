@@ -26,30 +26,32 @@ and `examples/drop_in_egui.rs` (bevy_egui UI painted by flo).
 ### Supported (parity with Bevy's StandardMaterial forward path)
 
 - `Mesh3d` + `StandardMaterial`: base color/metallic-roughness/normal/occlusion/emissive
-  textures, alpha modes (Opaque / Mask / Blend with back-to-front sort), unlit,
-  `double_sided` / `cull_mode`, vertex colors
-- Lights: directional / point / spot (up to 16), `GlobalAmbientLight`, ACES-fitted tonemap,
-  `Exposure`, reverse-Z depth like Bevy
-- Directional shadow map (2048², PCF 3×3), `shadow_maps_enabled`,
-  `NotShadowCaster` / `NotShadowReceiver`
+  textures, all alpha modes (Opaque / Mask / Blend / Premultiplied / Add / Multiply with
+  Bevy's exact blend states and back-to-front sort), unlit, `double_sided` / `cull_mode`,
+  vertex colors, per-image samplers (`ImageSampler`: nearest/linear, clamp/repeat/mirror)
+- Lights: directional / point / spot (up to 16), `GlobalAmbientLight` + per-camera
+  `AmbientLight`, ACES-fitted tonemap, `Exposure`, `DistanceFog` (linear/exp/exp²/
+  atmospheric + directional inscattering), reverse-Z depth like Bevy
+- Shadows: directional and spot maps (2048², PCF 3×3), `shadow_maps_enabled`,
+  `NotShadowCaster` / `NotShadowReceiver`, `CascadeShadowConfig` max distance
+- MSAA 4× (Bevy's default; `Msaa::Off` honored), window resize / swapchain recreation
 - `Visibility` / `InheritedVisibility`, `ClearColor` / `ClearColorConfig`, active camera by `order`
 - CPU skinning (`SkinnedMesh`), `FloDynamicMesh` (per-frame geometry), `FloSurface` (color
   override for meshes without `StandardMaterial`)
 - bevy_egui: add `EguiPlugin` normally; flo paints `EguiRenderOutput` on top of the scene
 
 Not drawn (warned once at runtime): `bevy_ui`/2D/sprites, custom WGSL materials,
-multiple cameras/windows, post-processing. Point/spot shadows and window resize are
-not implemented yet.
+multiple cameras/windows, post-processing, point-light shadows (cube maps).
 
 ### Performance
 
-`grapes_1000` (1000 textured instanced meshes, release, no vsync, same machine):
+`grapes_1000` (1000 textured instanced meshes, MSAA 4×, release, no vsync, same machine):
 
 | Renderer | FPS | Frame time |
 |----------|----:|-----------:|
-| Bevy wgpu (nativo) | ~450 | 2.22 ms |
-| **flo Vulkan** | **~780** | **1.26 ms** |
-| **flo OpenGL** | **~807** | **1.24 ms** |
+| Bevy wgpu (nativo) | ~451 | 2.22 ms |
+| **flo Vulkan** | **~779** | **1.28 ms** |
+| **flo OpenGL** | **~792** | **1.26 ms** |
 
 Static meshes are GPU-cached and drawn instanced, grouped by (mesh, material);
 per-frame data goes in a single UBO.

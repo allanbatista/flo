@@ -120,6 +120,11 @@ void main() {
     vec3 color = pbr_ambient(base.rgb, frame.ambient_exposure.rgb, ao);
 
     int n = int(frame.view_pos.w + 0.5);
+    // Extraction orders directional lights first.
+    vec3 fogDirToLight =
+        (n > 0 && int(frame.lights[0].dir_type.w + 0.5) == 0)
+            ? normalize(frame.lights[0].dir_type.xyz)
+            : vec3(0.0);
     for (int i = 0; i < n; ++i) {
         Light light = frame.lights[i];
         int t = int(light.dir_type.w + 0.5);
@@ -154,9 +159,12 @@ void main() {
             N, V, L, base.rgb, metallic, perceptualRoughness, reflectance, radiance);
     }
 
-    // Bevy: emissive scaled by output alpha, exposure applied to the total.
+    // Bevy: emissive scaled by output alpha, exposure applied to the total,
+    // fog after exposure and before tonemapping.
     color += emissive * outA;
-    color = tonemap_display(color * frame.ambient_exposure.w);
+    color *= frame.ambient_exposure.w;
+    color = apply_distance_fog(color, vPos, -V, fogDirToLight);
+    color = tonemap_display(color);
     // Bevy additive: rgb premultiplied by alpha, alpha 0 (dst keeps full weight).
     if (alphaMode == 4) {
         color *= outA;
