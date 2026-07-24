@@ -76,6 +76,18 @@ fn setup(
         Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((
+        SpotLight {
+            intensity: 8_000_000.0,
+            color: Color::srgb(1.0, 0.9, 0.7),
+            range: 20.0,
+            outer_angle: 0.5,
+            inner_angle: 0.3,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(-3.0, 4.0, 2.0).looking_at(Vec3::new(-1.0, 0.0, 0.0), Vec3::Y),
+    ));
+    commands.spawn((
         Mesh3d(meshes.add(Cuboid::default())),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.8, 0.3, 0.2),

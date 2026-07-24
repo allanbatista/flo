@@ -18,10 +18,12 @@ struct Light {
 
 FRAME_UBO_LAYOUT uniform FrameData {
     mat4 view_proj;
-    mat4 light_space;      // world -> shadow clip (directional shadow)
-    vec4 view_pos;         // xyz camera position, w = active light count
-    vec4 ambient_exposure; // rgb ambient radiance, w = exposure
-    vec4 shadow_params;    // x = enabled, y = texel size, z = depth bias, w = normal bias
+    mat4 light_space;         // world -> shadow clip (directional shadow)
+    mat4 spot_light_space;    // world -> shadow clip (spot shadow)
+    vec4 view_pos;            // xyz camera position, w = active light count
+    vec4 ambient_exposure;    // rgb ambient radiance, w = exposure
+    vec4 shadow_params;       // x = enabled, y = texel size, z = depth bias, w = normal bias
+    vec4 spot_shadow_params;  // same layout, spot map
     Light lights[MAX_LIGHTS];
 } frame;
 
