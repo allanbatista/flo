@@ -183,6 +183,8 @@ pub struct ExtractedFrame {
     pub has_shadow: bool,
     /// Opaque/mask groups first (instanced), then blend back-to-front.
     pub groups: Vec<DrawGroup>,
+    /// bevy_egui output converted for the legacy painters.
+    pub egui: Option<super::egui_bridge::EguiPaint>,
 }
 
 /// Hash key for instancing: same mesh + same material + same pipeline state.
@@ -442,10 +444,19 @@ pub fn flo_render_scene(
     ambient: Option<Res<GlobalAmbientLight>>,
     clear_color: Option<Res<ClearColor>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    egui_q: Query<(&bevy_egui::EguiRenderOutput, &bevy_egui::EguiOutput)>,
 ) {
     let Some(mut renderer) = renderer else {
         return;
     };
+
+    // bevy_egui output (host adds EguiPlugin; without it the query is empty).
+    let egui_paint = egui_q
+        .iter()
+        .find(|(out, _)| !out.is_empty())
+        .map(|(out, meta)| {
+            super::egui_bridge::convert(&out.paint_jobs, &out.textures_delta, meta.pixels_per_point)
+        });
 
     let Ok(window) = windows.single() else {
         return;
@@ -474,6 +485,7 @@ pub fn flo_render_scene(
             clear_color: resolve_clear_color(None, clear_color.as_deref()),
             has_shadow: false,
             groups: Vec::new(),
+            egui: egui_paint,
         });
         return;
     };
@@ -646,6 +658,7 @@ pub fn flo_render_scene(
         clear_color: resolve_clear_color(Some(camera), clear_color.as_deref()),
         has_shadow: shadow.is_some(),
         groups,
+        egui: egui_paint,
     });
 }
 
@@ -1384,6 +1397,8 @@ struct VulkanScene {
     tex_cache: HashMap<AssetId<Image>, Texture>,
     set_cache: HashMap<[Option<AssetId<Image>>; 5], vk::DescriptorSet>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, VulkanGpuMesh>,
+    /// Lazily created when bevy_egui output shows up.
+    egui: Option<egui_ash_renderer::Renderer>,
 }
 
 /// Bind the shadow map (comparison sampler) at set 0 / binding 1.
@@ -1624,6 +1639,7 @@ impl VulkanScene {
             tex_cache: HashMap::new(),
             set_cache: HashMap::new(),
             gpu_mesh_cache: HashMap::new(),
+            egui: None,
         })
     }
 
@@ -1801,6 +1817,37 @@ impl VulkanScene {
             }
             self.dyn_vertex_bufs[slot].upload(&self.core, vb);
             self.dyn_index_bufs[slot].upload(&self.core, ib);
+        }
+
+        // egui: renderer on demand; texture uploads use their own submits.
+        if let Some(ep) = &frame.egui {
+            if self.egui.is_none() {
+                match egui_ash_renderer::Renderer::with_default_allocator(
+                    &self.core.instance,
+                    self.core.physical_device,
+                    self.core.device.clone(),
+                    self.core.render_pass,
+                    egui_ash_renderer::Options {
+                        in_flight_frames: MAX_FRAMES_IN_FLIGHT,
+                        srgb_framebuffer: true,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(r) => self.egui = Some(r),
+                    Err(e) => eprintln!("flo vulkan egui renderer: {e}"),
+                }
+            }
+            if let Some(r) = &mut self.egui {
+                if !ep.delta.set.is_empty() {
+                    if let Err(e) = r.set_textures(
+                        self.core.graphics_queue,
+                        self.core.command_pool,
+                        ep.delta.set.as_slice(),
+                    ) {
+                        eprintln!("flo vulkan egui textures: {e}");
+                    }
+                }
+            }
         }
 
         self.frame_ubos[slot].upload(&self.core, bytemuck::bytes_of(&frame.frame));
@@ -2001,6 +2048,22 @@ impl VulkanScene {
                     .cmd_draw_indexed(cb, i_count, inst_count, i_first, 0, 0);
             }
 
+            if let (Some(ep), Some(r)) = (&frame.egui, &mut self.egui) {
+                if let Err(e) = r.cmd_draw(
+                    cb,
+                    self.core.swapchain_extent,
+                    ep.pixels_per_point,
+                    &ep.primitives,
+                ) {
+                    eprintln!("flo vulkan egui draw: {e}");
+                }
+                if !ep.delta.free.is_empty() {
+                    if let Err(e) = r.free_textures(&ep.delta.free) {
+                        eprintln!("flo vulkan egui free: {e}");
+                    }
+                }
+            }
+
             self.core.device.cmd_end_render_pass(cb);
             self.core.device.end_command_buffer(cb).expect("end cb");
         }
@@ -2069,6 +2132,8 @@ struct OpenGlScene {
     tex_cache: HashMap<AssetId<Image>, glow::Texture>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, OpenGlGpuMesh>,
     default_textures: [glow::Texture; 5],
+    /// Lazily created when bevy_egui output shows up.
+    egui_painter: Option<egui_glow::Painter>,
 }
 
 #[cfg(feature = "opengl")]
@@ -2278,6 +2343,7 @@ impl OpenGlScene {
             tex_cache: HashMap::new(),
             gpu_mesh_cache: HashMap::new(),
             default_textures,
+            egui_painter: None,
         })
     }
 
@@ -2579,6 +2645,30 @@ impl OpenGlScene {
                 }
             }
             gl.bind_vertex_array(None);
+
+            // egui on top of the 3D scene.
+            if let Some(ep) = &frame.egui {
+                if self.egui_painter.is_none() {
+                    match egui_glow::Painter::new(self.ctx.gl.clone(), "", None, false) {
+                        Ok(p) => self.egui_painter = Some(p),
+                        Err(e) => eprintln!("flo gl egui painter: {e}"),
+                    }
+                }
+                if let Some(p) = &mut self.egui_painter {
+                    p.paint_and_update_textures(
+                        [self.width, self.height],
+                        ep.pixels_per_point,
+                        &ep.primitives,
+                        &ep.delta,
+                    );
+                    // egui_glow leaves scissor/blend on and depth/sRGB off.
+                    let gl = &self.ctx.gl;
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.disable(glow::BLEND);
+                    gl.enable(glow::DEPTH_TEST);
+                    gl.enable(glow::FRAMEBUFFER_SRGB);
+                }
+            }
         }
         if let Err(e) = self.ctx.swap_buffers() {
             eprintln!("flo opengl swap: {e}");

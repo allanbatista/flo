@@ -20,6 +20,10 @@ name = "drop_in"
 path = "examples/drop_in.rs"
 
 [[example]]
+name = "drop_in_egui"
+path = "examples/drop_in_egui.rs"
+
+[[example]]
 name = "triangle"
 path = "examples/triangle.rs"
 
