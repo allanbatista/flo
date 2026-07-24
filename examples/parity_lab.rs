@@ -93,7 +93,9 @@ fn mutate_once(
             return;
         }
         m.tick = (time.elapsed_secs() * 3.0) as u64;
-    } else if m.done || time.elapsed_secs() < 2.0 {
+    } else if m.done || time.elapsed_secs() < 0.5 {
+        // Mutate early so both flo (fast start) and Bevy (slow wgpu start) are
+        // well past the trigger by the ~8 s capture — avoids timing flakiness.
         return;
     }
     if let Some(mut img) = images.get_mut(&m.image) {
@@ -261,6 +263,32 @@ fn setup(
     ground(&mut commands, &mut meshes, &mut materials);
 
     match scene.as_str() {
+        "shadow_point" => {
+            // A point light in the middle casting cube shadows onto a floor and
+            // surrounding boxes. (Overrides the shared directional key light.)
+            let cube = meshes.add(Cuboid::default());
+            let mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.75, 0.5, 0.4),
+                ..default()
+            });
+            // Boxes around the light so shadows fall in several directions.
+            for (x, z) in [(-2.5, 0.0), (2.5, 0.0), (0.0, -2.5), (0.0, 2.5)] {
+                commands.spawn((
+                    Mesh3d(cube.clone()),
+                    MeshMaterial3d(mat.clone()),
+                    Transform::from_xyz(x, 0.6, z),
+                ));
+            }
+            commands.spawn((
+                PointLight {
+                    intensity: 4_000_000.0,
+                    range: 20.0,
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                Transform::from_xyz(0.0, 2.5, 0.0),
+            ));
+        }
         "shadow_csm" => {
             // Objects near and far to exercise both CSM cascades.
             let cube = meshes.add(Cuboid::new(1.0, 2.0, 1.0));

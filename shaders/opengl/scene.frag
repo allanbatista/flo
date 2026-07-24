@@ -10,6 +10,7 @@ uniform sampler3D dt_lut;
 
 uniform sampler2DShadow shadowMap;
 uniform sampler2DShadow spotShadowMap;
+uniform sampler2DShadow pointShadowMap;
 
 uniform sampler2D baseMap;
 uniform sampler2D mrMap;
@@ -71,6 +72,20 @@ float shadow_directional(vec3 worldPos, vec3 N) {
     float col = (vdist < frame.csm.x) ? 0.0 : 1.0;
     mat4 ls = (col < 0.5) ? frame.light_space : frame.light_space_far;
     return shadow_pcf(shadowMap, ls, frame.shadow_params, worldPos, N, col, frame.csm.y);
+}
+// Point-light cube shadow: pick a cube face from the light->fragment direction.
+float shadow_point(vec3 worldPos, vec3 N) {
+    if (frame.point_shadow_params.x < 0.5) {
+        return 1.0;
+    }
+    vec3 d = worldPos - frame.point_shadow_pos.xyz;
+    vec3 ad = abs(d);
+    float face;
+    if (ad.x >= ad.y && ad.x >= ad.z) face = d.x > 0.0 ? 0.0 : 1.0;
+    else if (ad.y >= ad.z)            face = d.y > 0.0 ? 2.0 : 3.0;
+    else                              face = d.z > 0.0 ? 4.0 : 5.0;
+    mat4 ls = frame.point_light_space[int(face)];
+    return shadow_pcf(pointShadowMap, ls, frame.point_shadow_params, worldPos, N, face, 6.0);
 }
 
 void main() {
@@ -162,6 +177,8 @@ void main() {
                 if (light.color_shadow.w > 0.5 && u_flags_mode.w > 0.5) {
                     att *= shadow_pcf(spotShadowMap, frame.spot_light_space, frame.spot_shadow_params, vPos, N, 0.0, 1.0);
                 }
+            } else if (t == 1 && light.color_shadow.w > 0.5 && u_flags_mode.w > 0.5) {
+                att *= shadow_point(vPos, N);
             }
             radiance = light.color_shadow.rgb * att;
         }

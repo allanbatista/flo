@@ -92,6 +92,12 @@ pub struct FrameData {
     pub tonemap: [f32; 4],
     /// x = CSM split (view distance near→far), y = cascade count
     pub csm: [f32; 4],
+    /// Point-light cube shadow: xyz = light position, w = 1/range
+    pub point_shadow_pos: [f32; 4],
+    /// x = enabled, y = texel size, z = depth bias, w = normal bias
+    pub point_shadow_params: [f32; 4],
+    /// 6 cube-face light matrices (+X,-X,+Y,-Y,+Z,-Z) in a 6-wide atlas.
+    pub point_light_space: [[[f32; 4]; 4]; 6],
     pub lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -237,6 +243,8 @@ pub struct ExtractedFrame {
     pub has_shadow: bool,
     /// Run the spot shadow pass this frame.
     pub has_spot_shadow: bool,
+    /// Run the point-light cube shadow pass this frame.
+    pub has_point_shadow: bool,
     /// Opaque/mask groups first (instanced), then blend back-to-front.
     pub groups: Vec<DrawGroup>,
     /// bevy_egui output converted for the legacy painters.
@@ -685,6 +693,7 @@ pub fn flo_render_scene(
             vsync,
             has_shadow: false,
             has_spot_shadow: false,
+            has_point_shadow: false,
             groups: Vec::new(),
             egui: egui_paint,
             active_lut: None,
@@ -709,12 +718,7 @@ pub fn flo_render_scene(
             format!("{total_lights} lights in scene; flo uses the first {MAX_LIGHTS}")
         });
     }
-    if lights.point.iter().any(|(pl, ..)| pl.shadow_maps_enabled) {
-        renderer.warn_once("point-shadow", || {
-            "point light shadows (cube maps) are not implemented; light renders unshadowed".into()
-        });
-    }
-    let (gpu_lights, n_lights, shadow, spot_shadow) =
+    let (gpu_lights, n_lights, shadow, spot_shadow, point_shadow) =
         extract_lights(&lights.dir, &lights.point, &lights.spot, cam_tf, projection);
 
     // Tonemapping: mode + LUT (default TonyMcMapface). Upload the LUT once.
@@ -785,6 +789,15 @@ pub fn flo_render_scene(
         fog_dir_color,
         tonemap: [tm_mode, lut_dims, 0.0, 0.0],
         csm: [csm_split, 2.0, 0.0, 0.0],
+        point_shadow_pos: point_shadow
+            .map(|s| [s.pos.x, s.pos.y, s.pos.z, s.inv_range])
+            .unwrap_or([0.0; 4]),
+        point_shadow_params: point_shadow
+            .map(|s| [1.0, 1.0 / SHADOW_MAP_SIZE as f32, s.depth_bias, s.normal_bias])
+            .unwrap_or([0.0; 4]),
+        point_light_space: point_shadow
+            .map(|s| s.faces.map(|m| m.to_cols_array_2d()))
+            .unwrap_or([Mat4::IDENTITY.to_cols_array_2d(); 6]),
         lights: gpu_lights,
     };
 
@@ -946,6 +959,7 @@ pub fn flo_render_scene(
         vsync,
         has_shadow: shadow.is_some(),
         has_spot_shadow: spot_shadow.is_some(),
+        has_point_shadow: point_shadow.is_some(),
         groups,
         egui: egui_paint,
         active_lut,
@@ -1017,6 +1031,9 @@ fn empty_frame() -> FrameData {
         fog_dir_color: [0.0; 4],
         tonemap: [TONEMAP_TONY, 48.0, 0.0, 0.0],
         csm: [f32::MAX, 2.0, 0.0, 0.0],
+        point_shadow_pos: [0.0; 4],
+        point_shadow_params: [0.0; 4],
+        point_light_space: [Mat4::IDENTITY.to_cols_array_2d(); 6],
         lights: [GpuLight::zeroed(); MAX_LIGHTS],
     }
 }
@@ -1063,6 +1080,16 @@ fn resolve_clear_color(camera: Option<&Camera>, res: Option<&ClearColor>) -> [f3
     };
     let l = color.to_linear();
     [l.red, l.green, l.blue, 1.0]
+}
+
+/// Point-light cube shadow (6 face matrices into a 6-wide depth atlas).
+#[derive(Clone, Copy)]
+struct PointShadow {
+    faces: [Mat4; 6],
+    pos: Vec3,
+    inv_range: f32,
+    depth_bias: f32,
+    normal_bias: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -1149,11 +1176,13 @@ fn extract_lights(
     usize,
     Option<ShadowInfo>,
     Option<ShadowInfo>,
+    Option<PointShadow>,
 ) {
     let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
     let mut n = 0;
     let mut shadow = None;
     let mut spot_shadow = None;
+    let mut point_shadow = None;
     let visible =
         |vis: Option<&InheritedVisibility>| vis.map(|v| v.get()).unwrap_or(true);
 
@@ -1207,6 +1236,18 @@ fn extract_lights(
         let c = pl.color.to_linear();
         let range = pl.range.max(0.001);
         let p = tf.translation();
+        // First shadowed point light gets a 6-face cube shadow.
+        let has_shadow = pl.shadow_maps_enabled && point_shadow.is_none();
+        if has_shadow {
+            let texel = 2.0 * range / SHADOW_MAP_SIZE as f32; // 90° fov far-plane texel
+            point_shadow = Some(PointShadow {
+                faces: point_cube_faces(p, range),
+                pos: p,
+                inv_range: 1.0 / range,
+                depth_bias: pl.shadow_depth_bias.max(0.02) / range,
+                normal_bias: pl.shadow_normal_bias * texel * 0.5,
+            });
+        }
         lights[n] = GpuLight {
             pos_range: [p.x, p.y, p.z, 1.0 / (range * range)],
             dir_type: [0.0, 0.0, 0.0, 1.0],
@@ -1214,7 +1255,7 @@ fn extract_lights(
                 c.red * pl.intensity * inv_4pi,
                 c.green * pl.intensity * inv_4pi,
                 c.blue * pl.intensity * inv_4pi,
-                0.0,
+                if has_shadow { 1.0 } else { 0.0 },
             ],
             cone: [0.0; 4],
         };
@@ -1264,7 +1305,7 @@ fn extract_lights(
         n += 1;
     }
 
-    (lights, n, shadow, spot_shadow)
+    (lights, n, shadow, spot_shadow, point_shadow)
 }
 
 fn orthonormal_up(axis: Vec3) -> Vec3 {
@@ -1273,6 +1314,21 @@ fn orthonormal_up(axis: Vec3) -> Vec3 {
     } else {
         Vec3::Y
     }
+}
+
+/// Point-light cube shadow: the 6 face view-projection matrices in the order
+/// +X,-X,+Y,-Y,+Z,-Z (matches scene.frag's face selection). 90° perspective.
+fn point_cube_faces(pos: Vec3, range: f32) -> [Mat4; 6] {
+    let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.05, range.max(0.1));
+    let dirs = [
+        (Vec3::X, -Vec3::Y),
+        (-Vec3::X, -Vec3::Y),
+        (Vec3::Y, Vec3::Z),
+        (-Vec3::Y, -Vec3::Z),
+        (Vec3::Z, -Vec3::Y),
+        (-Vec3::Z, -Vec3::Y),
+    ];
+    dirs.map(|(d, up)| proj * Mat4::look_at_rh(pos, pos + d, up))
 }
 
 // ---------------------------------------------------------------------------
@@ -2200,6 +2256,7 @@ struct VulkanScene {
     targets: SceneTargets,
     shadow: VulkanShadow,
     shadow_spot: VulkanShadow,
+    shadow_point: VulkanShadow,
     // (pipeline, layout): blend class {opaque, alpha, premult/add, multiply}
     // × [cull|nocull] + lines
     pipe_tri: [(vk::Pipeline, vk::PipelineLayout); 8],
@@ -2309,6 +2366,12 @@ impl VulkanScene {
             // binding 3: tonemapping LUT (sampler3D)
             vk::DescriptorSetLayoutBinding::default()
                 .binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // binding 4: point-light cube shadow atlas
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -2448,7 +2511,7 @@ impl VulkanScene {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 5 * 256 + 6 * MAX_FRAMES_IN_FLIGHT as u32,
+                descriptor_count: 5 * 256 + 8 * MAX_FRAMES_IN_FLIGHT as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
@@ -2465,6 +2528,9 @@ impl VulkanScene {
         let shadow = VulkanShadow::new(&core, 2, vertex_bindings.clone(), vertex_attrs.clone())?;
         let shadow_spot =
             VulkanShadow::new(&core, 1, vertex_bindings.clone(), vertex_attrs.clone())?;
+        // Point cube shadow: 6 faces side by side.
+        let shadow_point =
+            VulkanShadow::new(&core, 6, vertex_bindings.clone(), vertex_attrs.clone())?;
 
         let ubo_size = std::mem::size_of::<FrameData>() as u64;
         let mut frame_ubos = Vec::new();
@@ -2487,6 +2553,14 @@ impl VulkanScene {
             );
             // binding 3: default LUT (rebound per frame if a LUT mode is active)
             update_descriptor_sets_texture(&core.device, set, default_lut.view, lut_sampler, 3);
+            // binding 4: point cube shadow atlas
+            update_descriptor_sets_shadow(
+                &core.device,
+                set,
+                shadow_point.view,
+                shadow_point.sampler,
+                4,
+            );
             frame_ubos.push(ubo);
             frame_sets.push(set);
             instance_bufs.push(StreamBuf::new(
@@ -2511,6 +2585,7 @@ impl VulkanScene {
             targets,
             shadow,
             shadow_spot,
+            shadow_point,
             pipe_tri,
             pipe_line,
             descriptor_pool,
@@ -2901,12 +2976,13 @@ impl VulkanScene {
             ls.w_axis.y = -ls.w_axis.y;
             ls
         };
-        // Directional: 2 CSM cascades side by side. Spot: 1 map.
+        // Directional: 2 CSM cascades side by side. Spot: 1 map. Point: 6 faces.
         let dir_cascades = [
             flip_y(frame.frame.light_space),
             flip_y(frame.frame.light_space_far),
         ];
         let spot_cascades = [flip_y(frame.frame.spot_light_space)];
+        let point_cascades: [Mat4; 6] = std::array::from_fn(|i| flip_y(frame.frame.point_light_space[i]));
 
         let cb = self.core.command_buffers[image_index as usize];
         let fb = self.targets.main_fbs[image_index as usize];
@@ -2940,6 +3016,21 @@ impl VulkanScene {
                     cb,
                     frame,
                     &spot_cascades,
+                    &self.gpu_mesh_cache,
+                    self.dyn_vertex_bufs[slot].buffer,
+                    self.dyn_index_bufs[slot].buffer,
+                    self.instance_bufs[slot].buffer,
+                    &inst.shadow,
+                    &dyn_spans,
+                );
+            }
+            if frame.has_point_shadow {
+                record_shadow_pass(
+                    &self.core,
+                    &self.shadow_point,
+                    cb,
+                    frame,
+                    &point_cascades,
                     &self.gpu_mesh_cache,
                     self.dyn_vertex_bufs[slot].buffer,
                     self.dyn_index_bufs[slot].buffer,
@@ -3320,6 +3411,8 @@ struct OpenGlScene {
     shadow_tex: glow::Texture,
     shadow_spot_fbo: glow::Framebuffer,
     shadow_spot_tex: glow::Texture,
+    shadow_point_fbo: glow::Framebuffer,
+    shadow_point_tex: glow::Texture,
     samples: u32,
     msaa: Option<GlMsaaTarget>,
     uniforms: GlUniforms,
@@ -3570,6 +3663,8 @@ impl OpenGlScene {
         // Directional map is a 2-cascade atlas (2× wide); spot is single.
         let (shadow_fbo, shadow_tex) = unsafe { gl_create_shadow_target(&ctx.gl, 2)? };
         let (shadow_spot_fbo, shadow_spot_tex) = unsafe { gl_create_shadow_target(&ctx.gl, 1)? };
+        let (shadow_point_fbo, shadow_point_tex) =
+            unsafe { gl_create_shadow_target(&ctx.gl, 6)? };
 
         let (uniforms, ubo, instance_vbo, dyn_vao, dyn_vbo, dyn_ebo) = unsafe {
             let gl = &ctx.gl;
@@ -3590,6 +3685,9 @@ impl OpenGlScene {
             }
             if let Some(u) = gl.get_uniform_location(program, "dt_lut") {
                 gl.uniform_1_i32(Some(&u), 7);
+            }
+            if let Some(u) = gl.get_uniform_location(program, "pointShadowMap") {
+                gl.uniform_1_i32(Some(&u), 8);
             }
             let ubo = gl.create_buffer().map_err(|e| e.to_string())?;
             gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(ubo));
@@ -3670,6 +3768,8 @@ impl OpenGlScene {
             shadow_tex,
             shadow_spot_fbo,
             shadow_spot_tex,
+            shadow_point_fbo,
+            shadow_point_tex,
             samples,
             msaa,
             uniforms,
@@ -3873,7 +3973,16 @@ impl OpenGlScene {
                 let spot = [frame.frame.spot_light_space];
                 gl_record_shadow_pass(self, self.shadow_spot_fbo, frame, &spot, &inst.shadow);
             }
-            if frame.has_shadow || frame.has_spot_shadow {
+            if frame.has_point_shadow {
+                gl_record_shadow_pass(
+                    self,
+                    self.shadow_point_fbo,
+                    frame,
+                    &frame.frame.point_light_space,
+                    &inst.shadow,
+                );
+            }
+            if frame.has_shadow || frame.has_spot_shadow || frame.has_point_shadow {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 gl.clear_depth_f32(0.0);
                 gl.depth_func(glow::GEQUAL);
@@ -3900,11 +4009,13 @@ impl OpenGlScene {
             );
             gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(self.ubo));
 
-            // Shadow maps on units 5/6, tonemapping LUT on unit 7.
+            // Shadow maps on units 5/6, LUT on 7, point cube atlas on 8.
             gl.active_texture(glow::TEXTURE5);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_tex));
             gl.active_texture(glow::TEXTURE6);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_spot_tex));
+            gl.active_texture(glow::TEXTURE8);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_point_tex));
             let lut = frame
                 .active_lut
                 .and_then(|id| self.lut_cache.get(&id).copied())

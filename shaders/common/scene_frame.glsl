@@ -31,6 +31,9 @@ FRAME_UBO_LAYOUT uniform FrameData {
     vec4 fog_dir_color;       // rgb directional-light inscattering color
     vec4 tonemap;             // x = mode, y = LUT dims (48/32/64)
     vec4 csm;                 // x = cascade split (view dist), y = cascade count
+    vec4 point_shadow_pos;    // xyz = point light pos, w = 1/range
+    vec4 point_shadow_params; // x = enabled, y = texel, z = depth bias, w = normal bias
+    mat4 point_light_space[6];// cube faces +X,-X,+Y,-Y,+Z,-Z
     Light lights[MAX_LIGHTS];
 } frame;
 
