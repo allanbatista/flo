@@ -27,7 +27,7 @@ use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
 use std::collections::HashMap;
 
 use crate::scene::mesh::{MeshData, Vertex};
-use crate::scene::texture_data::TextureData;
+use crate::scene::texture_data::{GpuImage, TextureData};
 
 use super::flo_components::{FloDynamicMesh, FloSurface};
 use super::{resolve_backend, BackendKind, BackendPreference, RenderEngine};
@@ -1119,39 +1119,86 @@ fn sampler_from_image(img: &Image) -> crate::scene::texture_data::SamplerDesc {
     }
 }
 
-fn image_to_texture(img: &Image, srgb: bool) -> Option<TextureData> {
+/// Map a Bevy/wgpu format to a flo logical format. For 8-bit RGBA/BGRA the
+/// sRGB-ness is taken from `want_srgb` (base color vs data maps); all other
+/// formats carry their sRGB variant explicitly. Unknown → None (caller warns).
+fn map_tex_format(
+    f: bevy::render::render_resource::TextureFormat,
+    want_srgb: bool,
+) -> Option<crate::scene::texture_data::TexFormat> {
+    use bevy::render::render_resource::TextureFormat as F;
+    use crate::scene::texture_data::TexFormat as T;
+    Some(match f {
+        F::Rgba8Unorm | F::Rgba8UnormSrgb => {
+            if want_srgb {
+                T::Rgba8UnormSrgb
+            } else {
+                T::Rgba8Unorm
+            }
+        }
+        F::Bgra8Unorm | F::Bgra8UnormSrgb => {
+            if want_srgb {
+                T::Bgra8UnormSrgb
+            } else {
+                T::Bgra8Unorm
+            }
+        }
+        F::R8Unorm => T::R8Unorm,
+        F::Rg8Unorm => T::Rg8Unorm,
+        F::R16Float => T::R16Float,
+        F::Rg16Float => T::Rg16Float,
+        F::Rgba16Float => T::Rgba16Float,
+        F::R32Float => T::R32Float,
+        F::Rgba32Float => T::Rgba32Float,
+        F::Bc1RgbaUnorm => T::Bc1RgbaUnorm,
+        F::Bc1RgbaUnormSrgb => T::Bc1RgbaUnormSrgb,
+        F::Bc2RgbaUnorm => T::Bc2RgbaUnorm,
+        F::Bc2RgbaUnormSrgb => T::Bc2RgbaUnormSrgb,
+        F::Bc3RgbaUnorm => T::Bc3RgbaUnorm,
+        F::Bc3RgbaUnormSrgb => T::Bc3RgbaUnormSrgb,
+        F::Bc4RUnorm => T::Bc4RUnorm,
+        F::Bc5RgUnorm => T::Bc5RgUnorm,
+        F::Bc6hRgbUfloat => T::Bc6hRgbUfloat,
+        F::Bc7RgbaUnorm => T::Bc7RgbaUnorm,
+        F::Bc7RgbaUnormSrgb => T::Bc7RgbaUnormSrgb,
+        _ => return None,
+    })
+}
+
+/// Build a `GpuImage` (format + mip chain + sampler) from a Bevy `Image`.
+fn image_to_gpu(img: &Image, want_srgb: bool) -> Option<GpuImage> {
     let data = img.data.as_ref()?;
     let w = img.texture_descriptor.size.width;
     let h = img.texture_descriptor.size.height;
     if w == 0 || h == 0 {
         return None;
     }
-    use bevy::render::render_resource::TextureFormat;
-    let rgba = match img.texture_descriptor.format {
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => data.clone(),
-        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => {
-            let mut out = Vec::with_capacity(data.len());
-            for chunk in data.chunks_exact(4) {
-                out.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
-            }
-            out
+    let fmt = map_tex_format(img.texture_descriptor.format, want_srgb)?;
+    let n = img.texture_descriptor.mip_level_count.max(1);
+    let mut mips = Vec::new();
+    let mut off = 0usize;
+    for level in 0..n {
+        let lw = (w >> level).max(1);
+        let lh = (h >> level).max(1);
+        let sz = fmt.level_bytes(lw, lh);
+        if off + sz > data.len() {
+            break;
         }
-        other => {
-            if data.len() == (w * h * 4) as usize {
-                data.clone()
-            } else {
-                eprintln!("flo: unsupported image format {other:?}");
-                return None;
-            }
-        }
-    };
-    let mut tex = if srgb {
-        TextureData::new(rgba, w, h)
-    } else {
-        TextureData::new_linear(rgba, w, h)
-    };
-    tex.sampler = sampler_from_image(img);
-    Some(tex)
+        mips.push(crate::scene::texture_data::MipLevel {
+            width: lw,
+            height: lh,
+            bytes: data[off..off + sz].to_vec(),
+        });
+        off += sz;
+    }
+    if mips.is_empty() {
+        return None;
+    }
+    Some(GpuImage {
+        format: fmt,
+        mips,
+        sampler: sampler_from_image(img),
+    })
 }
 
 fn transform_vertex(v: &Vertex, model: Mat4) -> (Vec3, Vec3) {
@@ -1871,6 +1918,8 @@ struct VulkanScene {
     sampler_cache: HashMap<crate::scene::texture_data::SamplerDesc, vk::Sampler>,
     set_cache: HashMap<[Option<AssetId<Image>>; 5], vk::DescriptorSet>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, VulkanGpuMesh>,
+    /// Texture formats already reported as unsupported (warn once).
+    warned_fmt: std::collections::HashSet<String>,
     /// Lazily created when bevy_egui output shows up.
     egui: Option<egui_ash_renderer::Renderer>,
 }
@@ -2163,6 +2212,7 @@ impl VulkanScene {
             sampler_cache: HashMap::new(),
             set_cache: HashMap::new(),
             gpu_mesh_cache: HashMap::new(),
+            warned_fmt: std::collections::HashSet::new(),
             egui: None,
         })
     }
@@ -2227,17 +2277,38 @@ impl VulkanScene {
         let Some(img) = images.get(id) else {
             return;
         };
-        let Some(data) = image_to_texture(img, srgb) else {
-            return;
+        // Unmappable or device-unsupported format → white fallback (once/format).
+        let gpu = match image_to_gpu(img, srgb) {
+            Some(g)
+                if super::vulkan::texture::format_supported(
+                    &self.core.instance,
+                    self.core.physical_device,
+                    super::vulkan::texture::vk_format(g.format),
+                ) =>
+            {
+                g
+            }
+            other => {
+                let f = format!("{:?}", img.texture_descriptor.format);
+                if self.warned_fmt.insert(f.clone()) {
+                    let why = if other.is_some() {
+                        "device does not support"
+                    } else {
+                        "flo cannot map"
+                    };
+                    eprintln!("flo: {why} texture format {f}; using white fallback");
+                }
+                GpuImage::rgba8(vec![255, 255, 255, 255], 1, 1, srgb)
+            }
         };
-        let sampler = match self.sampler_cache.get(&data.sampler) {
+        let sampler = match self.sampler_cache.get(&gpu.sampler) {
             Some(&s) => s,
             None => match super::vulkan::texture::create_sampler_from_desc(
                 &self.core.device,
-                &data.sampler,
+                &gpu.sampler,
             ) {
                 Ok(s) => {
-                    self.sampler_cache.insert(data.sampler, s);
+                    self.sampler_cache.insert(gpu.sampler, s);
                     s
                 }
                 Err(e) => {
@@ -2246,13 +2317,13 @@ impl VulkanScene {
                 }
             },
         };
-        match Texture::create(
+        match Texture::from_gpu_image(
             &self.core.instance,
             &self.core.device,
             self.core.physical_device,
             self.core.command_pool,
             self.core.graphics_queue,
-            &data,
+            &gpu,
         ) {
             Ok(tex) => {
                 self.tex_cache.insert(id, (tex, sampler));
@@ -2821,6 +2892,9 @@ struct OpenGlScene {
     dyn_ebo: glow::Buffer,
     width: u32,
     height: u32,
+    /// Device advertises S3TC/BPTC/RGTC compressed texture support.
+    compressed_ok: bool,
+    warned_fmt: std::collections::HashSet<String>,
     tex_cache: HashMap<AssetId<Image>, glow::Texture>,
     gpu_mesh_cache: HashMap<AssetId<Mesh>, OpenGlGpuMesh>,
     default_textures: [glow::Texture; 5],
@@ -3122,6 +3196,12 @@ impl OpenGlScene {
             ]
         };
 
+        let compressed_ok = {
+            let ext = ctx.gl.supported_extensions();
+            ext.contains("GL_EXT_texture_compression_s3tc")
+                && ext.contains("GL_ARB_texture_compression_bptc")
+        };
+
         Ok(Self {
             ctx,
             program,
@@ -3140,6 +3220,8 @@ impl OpenGlScene {
             dyn_ebo,
             width: width.max(1),
             height: height.max(1),
+            compressed_ok,
+            warned_fmt: std::collections::HashSet::new(),
             tex_cache: HashMap::new(),
             gpu_mesh_cache: HashMap::new(),
             default_textures,
@@ -3193,14 +3275,26 @@ impl OpenGlScene {
         let Some(img) = images.get(id) else {
             return;
         };
-        let Some(data) = image_to_texture(img, srgb) else {
-            return;
-        };
         if let Err(e) = self.ctx.make_current() {
             eprintln!("flo gl make_current: {e}");
             return;
         }
-        match unsafe { upload_rgba_texture(&self.ctx.gl, &data) } {
+        let gpu = match image_to_gpu(img, srgb) {
+            Some(g) if !g.format.is_compressed() || self.compressed_ok => g,
+            other => {
+                let f = format!("{:?}", img.texture_descriptor.format);
+                if self.warned_fmt.insert(f.clone()) {
+                    let why = if other.is_some() {
+                        "GL lacks the extension for"
+                    } else {
+                        "flo cannot map"
+                    };
+                    eprintln!("flo gl: {why} texture format {f}; using white fallback");
+                }
+                GpuImage::rgba8(vec![255, 255, 255, 255], 1, 1, srgb)
+            }
+        };
+        match unsafe { super::opengl::advanced::upload_gpu_image(&self.ctx.gl, &gpu) } {
             Ok(tex) => {
                 self.tex_cache.insert(id, tex);
             }

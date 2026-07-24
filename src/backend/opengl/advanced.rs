@@ -77,9 +77,40 @@ pub fn load_program(
     Ok(unsafe { compile_program(gl, &vs, &fs)? })
 }
 
-pub unsafe fn upload_rgba_texture(
+/// GL format for a logical format: (internal, format, type) for
+/// uncompressed, or (compressed_internal, 0, 0) for compressed.
+fn gl_format(fmt: crate::scene::texture_data::TexFormat) -> (u32, u32, u32) {
+    use crate::scene::texture_data::TexFormat::*;
+    // S3TC/BPTC/RGTC constants (present on desktop; checked before use).
+    match fmt {
+        Rgba8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
+        Rgba8UnormSrgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
+        Bgra8Unorm => (glow::RGBA8, glow::BGRA, glow::UNSIGNED_BYTE),
+        Bgra8UnormSrgb => (glow::SRGB8_ALPHA8, glow::BGRA, glow::UNSIGNED_BYTE),
+        R8Unorm => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
+        Rg8Unorm => (glow::RG8, glow::RG, glow::UNSIGNED_BYTE),
+        R16Float => (glow::R16F, glow::RED, glow::HALF_FLOAT),
+        Rg16Float => (glow::RG16F, glow::RG, glow::HALF_FLOAT),
+        Rgba16Float => (glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
+        R32Float => (glow::R32F, glow::RED, glow::FLOAT),
+        Rgba32Float => (glow::RGBA32F, glow::RGBA, glow::FLOAT),
+        Bc1RgbaUnorm => (glow::COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0),
+        Bc1RgbaUnormSrgb => (glow::COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT, 0, 0),
+        Bc2RgbaUnorm => (0x83F2, 0, 0), // DXT3
+        Bc2RgbaUnormSrgb => (0x8C4E, 0, 0),
+        Bc3RgbaUnorm => (glow::COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0),
+        Bc3RgbaUnormSrgb => (glow::COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT, 0, 0),
+        Bc4RUnorm => (glow::COMPRESSED_RED_RGTC1, 0, 0),
+        Bc5RgUnorm => (glow::COMPRESSED_RG_RGTC2, 0, 0),
+        Bc6hRgbUfloat => (glow::COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, 0, 0),
+        Bc7RgbaUnorm => (glow::COMPRESSED_RGBA_BPTC_UNORM, 0, 0),
+        Bc7RgbaUnormSrgb => (glow::COMPRESSED_SRGB_ALPHA_BPTC_UNORM, 0, 0),
+    }
+}
+
+pub unsafe fn upload_gpu_image(
     gl: &glow::Context,
-    data: &TextureData,
+    img: &crate::scene::texture_data::GpuImage,
 ) -> Result<glow::Texture, Box<dyn std::error::Error>> {
     use crate::scene::texture_data::{WRAP_MIRROR, WRAP_REPEAT};
     let filter = |linear: bool| if linear { glow::LINEAR } else { glow::NEAREST } as i32;
@@ -88,32 +119,59 @@ pub unsafe fn upload_rgba_texture(
         WRAP_MIRROR => glow::MIRRORED_REPEAT,
         _ => glow::CLAMP_TO_EDGE,
     } as i32;
-    let s = data.sampler;
+    let s = img.sampler;
+    let n_mips = img.mips.len() as i32;
     let tex = gl.create_texture().map_err(|e| format!("tex: {e}"))?;
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter(s.min_linear));
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter(s.mag_linear));
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap(s.wrap_u));
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap(s.wrap_v));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, n_mips - 1);
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-    // sRGB base color vs linear data maps (MR/normal/AO)
-    let internal = if data.srgb {
-        glow::SRGB8_ALPHA8 as i32
-    } else {
-        glow::RGBA8 as i32
-    };
-    gl.tex_image_2d(
-        glow::TEXTURE_2D,
-        0,
-        internal,
-        data.width as i32,
-        data.height as i32,
-        0,
-        glow::RGBA,
-        glow::UNSIGNED_BYTE,
-        glow::PixelUnpackData::Slice(Some(&data.pixels)),
-    );
+
+    let (internal, format, ty) = gl_format(img.format);
+    for (level, m) in img.mips.iter().enumerate() {
+        if img.format.is_compressed() {
+            gl.compressed_tex_image_2d(
+                glow::TEXTURE_2D,
+                level as i32,
+                internal as i32,
+                m.width as i32,
+                m.height as i32,
+                0,
+                m.bytes.len() as i32,
+                &m.bytes,
+            );
+        } else {
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                level as i32,
+                internal as i32,
+                m.width as i32,
+                m.height as i32,
+                0,
+                format,
+                ty,
+                glow::PixelUnpackData::Slice(Some(&m.bytes)),
+            );
+        }
+    }
     Ok(tex)
+}
+
+pub unsafe fn upload_rgba_texture(
+    gl: &glow::Context,
+    data: &TextureData,
+) -> Result<glow::Texture, Box<dyn std::error::Error>> {
+    let img = crate::scene::texture_data::GpuImage::rgba8(
+        data.pixels.clone(),
+        data.width,
+        data.height,
+        data.srgb,
+    );
+    upload_gpu_image(gl, &img)
 }
 
 pub unsafe fn upload_texture_array(

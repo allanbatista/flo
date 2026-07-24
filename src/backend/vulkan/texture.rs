@@ -1,11 +1,55 @@
 use ash::{vk, Instance};
 
 pub use crate::scene::texture_data::TextureData;
+use crate::scene::texture_data::{GpuImage, TexFormat};
 
 pub struct Texture {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
+    pub mip_levels: u32,
+}
+
+/// Logical format → Vulkan format.
+pub fn vk_format(fmt: TexFormat) -> vk::Format {
+    use TexFormat::*;
+    match fmt {
+        Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+        R8Unorm => vk::Format::R8_UNORM,
+        Rg8Unorm => vk::Format::R8G8_UNORM,
+        R16Float => vk::Format::R16_SFLOAT,
+        Rg16Float => vk::Format::R16G16_SFLOAT,
+        Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        R32Float => vk::Format::R32_SFLOAT,
+        Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+        Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
+        Bc1RgbaUnormSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
+        Bc2RgbaUnorm => vk::Format::BC2_UNORM_BLOCK,
+        Bc2RgbaUnormSrgb => vk::Format::BC2_SRGB_BLOCK,
+        Bc3RgbaUnorm => vk::Format::BC3_UNORM_BLOCK,
+        Bc3RgbaUnormSrgb => vk::Format::BC3_SRGB_BLOCK,
+        Bc4RUnorm => vk::Format::BC4_UNORM_BLOCK,
+        Bc5RgUnorm => vk::Format::BC5_UNORM_BLOCK,
+        Bc6hRgbUfloat => vk::Format::BC6H_UFLOAT_BLOCK,
+        Bc7RgbaUnorm => vk::Format::BC7_UNORM_BLOCK,
+        Bc7RgbaUnormSrgb => vk::Format::BC7_SRGB_BLOCK,
+    }
+}
+
+/// Whether the device can sample this format with optimal tiling.
+pub fn format_supported(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    fmt: vk::Format,
+) -> bool {
+    let props =
+        unsafe { instance.get_physical_device_format_properties(physical_device, fmt) };
+    props
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
 }
 
 impl Texture {
@@ -27,6 +71,7 @@ impl Texture {
         Self::create(instance, device, physical_device, command_pool, queue, &texture_data)
     }
 
+    /// Legacy single-level RGBA8 path (default textures, examples).
     pub fn create(
         instance: &Instance,
         device: &ash::Device,
@@ -35,38 +80,65 @@ impl Texture {
         queue: vk::Queue,
         texture_data: &TextureData,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let format = if texture_data.srgb {
-            vk::Format::R8G8B8A8_SRGB
-        } else {
-            vk::Format::R8G8B8A8_UNORM
-        };
-        let image_size = (texture_data.width * texture_data.height * 4) as vk::DeviceSize;
+        let img = GpuImage::rgba8(
+            texture_data.pixels.clone(),
+            texture_data.width,
+            texture_data.height,
+            texture_data.srgb,
+        );
+        Self::from_gpu_image(instance, device, physical_device, command_pool, queue, &img)
+    }
 
+    /// Upload any supported format with its full mip chain.
+    pub fn from_gpu_image(
+        instance: &Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        command_pool: vk::CommandPool,
+        queue: vk::Queue,
+        img: &GpuImage,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if img.mips.is_empty() {
+            return Err("GpuImage has no mip levels".into());
+        }
+        let format = vk_format(img.format);
+        let mip_levels = img.mips.len() as u32;
+
+        // All mips packed into one staging buffer (per-level offsets tracked).
+        let total: usize = img.mips.iter().map(|m| m.bytes.len()).sum();
         let (staging_buffer, staging_memory) = create_buffer(
             instance,
             device,
             physical_device,
-            image_size,
+            total.max(1) as vk::DeviceSize,
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
-
+        let mut offsets = Vec::with_capacity(img.mips.len());
         unsafe {
-            let data = device.map_memory(staging_memory, 0, image_size, vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(texture_data.pixels.as_ptr(), data as *mut u8, image_size as usize);
+            let data = device.map_memory(
+                staging_memory,
+                0,
+                total.max(1) as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )? as *mut u8;
+            let mut off = 0usize;
+            for m in &img.mips {
+                offsets.push(off);
+                std::ptr::copy_nonoverlapping(m.bytes.as_ptr(), data.add(off), m.bytes.len());
+                off += m.bytes.len();
+            }
             device.unmap_memory(staging_memory);
         }
 
-        let (image, memory) = create_image(
+        let (image, memory) = create_image_mip(
             instance,
             device,
             physical_device,
-            texture_data.width,
-            texture_data.height,
+            img.width(),
+            img.height(),
+            mip_levels,
             format,
-            vk::ImageTiling::OPTIMAL,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
 
         transition_image_layout(
@@ -74,27 +146,50 @@ impl Texture {
             command_pool,
             queue,
             image,
-            format,
+            mip_levels,
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         )?;
 
-        copy_buffer_to_image(
-            device,
-            command_pool,
-            queue,
-            staging_buffer,
-            image,
-            texture_data.width,
-            texture_data.height,
-        )?;
+        // One copy region per mip level.
+        let regions: Vec<vk::BufferImageCopy> = img
+            .mips
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(offsets[i] as vk::DeviceSize)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: i as u32,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: m.width,
+                        height: m.height,
+                        depth: 1,
+                    })
+            })
+            .collect();
+        let cb = begin_single_time_commands(device, command_pool)?;
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                cb,
+                staging_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
+            );
+        }
+        end_single_time_commands(device, command_pool, queue, cb)?;
 
         transition_image_layout(
             device,
             command_pool,
             queue,
             image,
-            format,
+            mip_levels,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         )?;
@@ -104,11 +199,15 @@ impl Texture {
             device.free_memory(staging_memory, None);
         }
 
-        let view = create_image_view(device, image, format)?;
-
-        Ok(Self { image, memory, view })
+        let view = create_image_view_mip(device, image, format, mip_levels)?;
+        Ok(Self {
+            image,
+            memory,
+            view,
+            mip_levels,
+        })
     }
-    
+
     pub fn destroy(&self, device: &ash::Device) {
         unsafe {
             device.destroy_image_view(self.view, None);
@@ -150,7 +249,8 @@ pub fn create_sampler_from_desc(
         .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
         .mip_lod_bias(0.0)
         .min_lod(0.0)
-        .max_lod(0.0);
+        // Sample all mips; single-mip images clamp to level 0 automatically.
+        .max_lod(vk::LOD_CLAMP_NONE);
     Ok(unsafe { device.create_sampler(&sampler_info, None)? })
 }
 
@@ -209,16 +309,14 @@ fn create_buffer(
     Ok((buffer, buffer_memory))
 }
 
-fn create_image(
+fn create_image_mip(
     instance: &Instance,
     device: &ash::Device,
     physical_device: vk::PhysicalDevice,
     width: u32,
     height: u32,
+    mip_levels: u32,
     format: vk::Format,
-    tiling: vk::ImageTiling,
-    usage: vk::ImageUsageFlags,
-    properties: vk::MemoryPropertyFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory), Box<dyn std::error::Error>> {
     let image_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -227,15 +325,15 @@ fn create_image(
             height,
             depth: 1,
         })
-        .mip_levels(1)
+        .mip_levels(mip_levels.max(1))
         .array_layers(1)
         .format(format)
-        .tiling(tiling)
+        .tiling(vk::ImageTiling::OPTIMAL)
         .initial_layout(vk::ImageLayout::UNDEFINED)
-        .usage(usage)
+        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .samples(vk::SampleCountFlags::TYPE_1);
-    
+
     let image = unsafe { device.create_image(&image_info, None)? };
     
     let mem_requirements = unsafe { device.get_image_memory_requirements(image) };
@@ -246,13 +344,13 @@ fn create_image(
             instance,
             physical_device,
             mem_requirements.memory_type_bits,
-            properties,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?);
-    
+
     let image_memory = unsafe { device.allocate_memory(&alloc_info, None)? };
-    
+
     unsafe { device.bind_image_memory(image, image_memory, 0)? };
-    
+
     Ok((image, image_memory))
 }
 
@@ -261,12 +359,12 @@ fn transition_image_layout(
     command_pool: vk::CommandPool,
     queue: vk::Queue,
     image: vk::Image,
-    _format: vk::Format,
+    mip_levels: u32,
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let command_buffer = begin_single_time_commands(device, command_pool)?;
-    
+
     let (src_access_mask, dst_access_mask, src_stage, dst_stage) = match (old_layout, new_layout) {
         (vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL) => (
             vk::AccessFlags::empty(),
@@ -282,7 +380,7 @@ fn transition_image_layout(
         ),
         _ => return Err("Unsupported layout transition".into()),
     };
-    
+
     let barrier = vk::ImageMemoryBarrier::default()
         .old_layout(old_layout)
         .new_layout(new_layout)
@@ -292,7 +390,7 @@ fn transition_image_layout(
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
-            level_count: 1,
+            level_count: mip_levels.max(1),
             base_array_layer: 0,
             layer_count: 1,
         })
@@ -308,49 +406,6 @@ fn transition_image_layout(
             &[],
             &[],
             &[barrier],
-        );
-    }
-    
-    end_single_time_commands(device, command_pool, queue, command_buffer)?;
-    
-    Ok(())
-}
-
-fn copy_buffer_to_image(
-    device: &ash::Device,
-    command_pool: vk::CommandPool,
-    queue: vk::Queue,
-    buffer: vk::Buffer,
-    image: vk::Image,
-    width: u32,
-    height: u32,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let command_buffer = begin_single_time_commands(device, command_pool)?;
-    
-    let region = vk::BufferImageCopy::default()
-        .buffer_offset(0)
-        .buffer_row_length(0)
-        .buffer_image_height(0)
-        .image_subresource(vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        })
-        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-        .image_extent(vk::Extent3D {
-            width,
-            height,
-            depth: 1,
-        });
-    
-    unsafe {
-        device.cmd_copy_buffer_to_image(
-            command_buffer,
-            buffer,
-            image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[region],
         );
     }
     
@@ -407,6 +462,15 @@ pub fn create_image_view(
     image: vk::Image,
     format: vk::Format,
 ) -> Result<vk::ImageView, Box<dyn std::error::Error>> {
+    create_image_view_mip(device, image, format, 1)
+}
+
+pub fn create_image_view_mip(
+    device: &ash::Device,
+    image: vk::Image,
+    format: vk::Format,
+    mip_levels: u32,
+) -> Result<vk::ImageView, Box<dyn std::error::Error>> {
     let view_info = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
@@ -414,13 +478,13 @@ pub fn create_image_view(
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
-            level_count: 1,
+            level_count: mip_levels.max(1),
             base_array_layer: 0,
             layer_count: 1,
         });
-    
+
     let image_view = unsafe { device.create_image_view(&view_info, None)? };
-    
+
     Ok(image_view)
 }
 
