@@ -1,10 +1,126 @@
-# Flo: Vulkan/Ash 3D Renderer Integrated with the Bevy Game Engine
+# Flo: Fast Bevy Renderers (Vulkan/ash + OpenGL/glow)
 
-## Warning
+Crate name: **`flo`**. Plugins: **`FloRenderPlugin`** (drop-in) and **`FloPlugin`** (bootstrap for the examples).
 
-In it's current state, Flo isn't meant to be used out-of-the-box, so it's not published as a crate. If you're a gamedev who wants to use Rust + Vulkan for a 3D game, you can fork this repo, learn from it, and modify it for your use case.
+## Drop-in usage (existing Bevy app)
 
-PR's are much appreciated, but if not, please ⭐**star** the repo so I know you found it helpful!
+Keep your `DefaultPlugins` configuration; only wgpu drawing is disabled:
+
+```rust
+use bevy::prelude::*;
+use bevy::render::{settings::WgpuSettings, RenderPlugin};
+use flo::FloRenderPlugin;
+
+App::new()
+    .add_plugins(DefaultPlugins.set(RenderPlugin {
+        render_creation: WgpuSettings { backends: None, ..default() }.into(),
+        ..default()
+    }))
+    .add_plugins(FloRenderPlugin::default())
+    .run();
+```
+
+Shaders are embedded in the binary — no files to ship. See `examples/drop_in.rs`
+and `examples/drop_in_egui.rs` (bevy_egui UI painted by flo).
+
+### Supported (parity with Bevy's StandardMaterial forward path)
+
+- `Mesh3d` + `StandardMaterial`: base color/metallic-roughness/normal/occlusion/emissive
+  textures, all alpha modes (Opaque / Mask / Blend / Premultiplied / Add / Multiply with
+  Bevy's exact blend states and back-to-front sort), unlit, `double_sided` / `cull_mode`,
+  vertex colors, per-image samplers (`ImageSampler`: nearest/linear, clamp/repeat/mirror)
+- Lights: directional / point / spot (up to 16), `GlobalAmbientLight` + per-camera
+  `AmbientLight`, ACES-fitted tonemap, `Exposure`, `DistanceFog` (linear/exp/exp²/
+  atmospheric + directional inscattering), reverse-Z depth like Bevy
+- Shadows: directional and spot maps (2048², PCF 3×3), `shadow_maps_enabled`,
+  `NotShadowCaster` / `NotShadowReceiver`, `CascadeShadowConfig` max distance
+- MSAA 4× (Bevy's default; `Msaa::Off` honored), window resize / swapchain recreation
+- `Visibility` / `InheritedVisibility`, `ClearColor` / `ClearColorConfig`, active camera by `order`
+- CPU skinning (`SkinnedMesh`), `FloDynamicMesh` (per-frame geometry), `FloSurface` (color
+  override for meshes without `StandardMaterial`)
+- bevy_egui: add `EguiPlugin` normally; flo paints `EguiRenderOutput` on top of the scene
+
+Not drawn (warned once at runtime): `bevy_ui`/2D/sprites, custom WGSL materials,
+multiple cameras/windows, post-processing, point-light shadows (cube maps).
+
+### Performance
+
+`grapes_1000` (1000 textured instanced meshes, MSAA 4×, release, no vsync, same machine):
+
+| Renderer | FPS | Frame time |
+|----------|----:|-----------:|
+| Bevy wgpu (nativo) | ~451 | 2.22 ms |
+| **flo Vulkan** | **~779** | **1.28 ms** |
+| **flo OpenGL** | **~792** | **1.26 ms** |
+
+Static meshes are GPU-cached and drawn instanced, grouped by (mesh, material);
+per-frame data goes in a single UBO.
+
+## Example harness
+
+One example scene → two engines:
+
+| Env | Meaning |
+|-----|---------|
+| `BACKEND=flo` (default) | Flo plugin extracts Bevy `Mesh3d` / lights / camera → Vulkan or OpenGL |
+| `BACKEND=bevy` | Stock Bevy wgpu / PBR |
+| `FLO_BACKEND=auto\|vulkan\|opengl` | GPU API when `BACKEND=flo` (default auto → Vulkan if feature on) |
+
+```bash
+BACKEND=bevy cargo run --release --example cube
+BACKEND=flo  cargo run --release --example cube
+FLO_BACKEND=opengl BACKEND=flo cargo run --release --example triangle
+
+cargo run --release --example wireframe_cube
+cargo run --release --example grapes
+cargo run --release --example grapes_1000
+cargo run --release --example aula
+cargo run --release --example fluid_sim
+cargo run --release --example mannequin_animation
+cargo run --release --example egui
+```
+
+Examples only spawn Bevy ECS scenes + `FloPlugin`. Render choice lives in the plugin.
+
+**Parity goal:** same Bevy ECS scene; Flo implements **Bevy-compatible** algorithms (not Blinn-Phong hacks):
+
+- GGX + Smith G + Schlick F (from Bevy/Filament `pbr_lighting`)
+- Multi-light: 1× directional (`color×illuminance`) + 1× point (`I/4π` + range attenuation)
+- Ambient: `GlobalAmbientLight` color×brightness (default brightness 80)
+- Exposure: Bevy `Exposure::BLENDER` (`ev100=9.7`)
+- Maps: base (sRGB), MR + normal + AO (**linear**); tangents for normal mapping
+- Tonemap: ACES fitted (LUT-free). Stock Bevy uses TonyMcMapface by default — for closer A/B set `Tonemapping::AcesFitted` on the camera
+
+Vulkan and OpenGL Flo share `shaders/common/pbr_lighting.glsl` + `tonemap.glsl`.
+
+| Example | Flo path |
+|---------|----------|
+| triangle, cube | PBR / unlit |
+| wireframe_cube | LineList + PBR shader |
+| grapes, grapes_1000, aula | full StandardMaterial maps |
+| fluid_sim | walls PBR; water/sky `FloSurface` |
+| mannequin_animation | CPU skin + PBR |
+| egui | 3D only on Flo; UI → `BACKEND=bevy` |
+
+Set `BEVY_ASSET_ROOT` if assets fail outside `cargo run`.
+
+```toml
+# Cargo.toml (consumer)
+flo = { git = "https://github.com/allanbatista/flo", features = ["vulkan", "opengl"] }
+# or path = "../flo"
+```
+
+```rust
+use flo::prelude::*;
+
+fn main() {
+    App::new()
+        .add_plugins(FloPlugin::default()) // BACKEND + FLO_BACKEND from env
+        .run();
+}
+```
+
+Not published to crates.io yet. PRs and stars appreciated.
 
 ## Motivation
 
@@ -19,12 +135,25 @@ My [colony simulation game](https://www.youtube.com/watch?v=xsxvuzM5Oyg), which 
 
 ## Setup
 
-1. Follow [Bevy setup instructions](https://bevy.org/learn/quick-start/getting-started/setup/) for Windows or Linux (this project is setup for Linux).
+### Linux (Debian/Ubuntu)
 
-    If you choose not to install the alternative linker specified in [.cargo/config.toml](.cargo/config.toml) (mold for Linux, lld for Windows), then delete [.cargo/config.toml](.cargo/config.toml). This might make compilation much slower.
+Instale as dependências nativas:
 
-2. Install Vulkan SDK
-3. Install glslc or glslangValidator to compile shaders (only needed if you're modifying the shaders)
+```bash
+sudo apt update
+sudo apt install build-essential clang pkg-config libudev-dev libasound2-dev libvulkan-dev vulkan-tools
+```
+
+O projeto usa Rust `nightly` (definido em [rust-toolchain.toml](rust-toolchain.toml)); instale-o com `rustup toolchain install nightly` se necessário. O linker padrão é `clang`; `mold` não é necessário.
+
+Compile e execute o exemplo básico:
+
+```bash
+cargo build --release --example triangle
+cargo run --release --example triangle
+```
+
+Instale `glslc` ou `glslangValidator` somente ao modificar shaders.
 
 #### For Windows Users Only:
 
@@ -41,27 +170,20 @@ You can watch these examples running on the Steam Deck in [this video](https://w
 
 Flo is simpler, uglier, and harder to to use than the wgpu renderer, so these benchmarks aren’t a fair comparison. However, the FPS loss from improving this project will partially be offset by making the pipeline multi-threaded. It's currently single-threaded for simplicity.
 
-| Example | Command | Description | FPS Benchmark on Steam Deck LCD (averaged over 10s) |
-|---------|---------|-------------| --------------------------------- |
-| **Triangle** | `cargo run --release --example triangle` | Basic red triangle - Vulkan/ash integration, basic pipeline setup | 1820.1
-| **Triangle (Bevy)** | `cargo run --release --example triangle_bevy` | Same triangle using Bevy's default WGPU renderer for performance comparison | 451.0
-| **Cube** | `cargo run --release --example cube` | Animated 3D cube - directional lighting, push constants for rotation | 1817.7
-| **Cube (Bevy)** | `cargo run --release --example cube_bevy` | Same cube using Bevy's default WGPU renderer for performance comparison | 445.9
-| **Wireframe Cube** | `cargo run --release --example wireframe_cube` | Wireframe rendering - line-to-triangle conversion, rotating camera, custom mesh generation | 1769.4
-| **Wireframe Cube (Bevy)** | `cargo run --release --example wireframe_cube_bevy` | Wireframe cube using Bevy's built-in wireframe plugin for performance comparison | 449.2
-| **Grapes** | `cargo run --release --example grapes` | GLB model with textures - 1024x1024 texture, descriptor sets, 784 vertices/2064 indices | 1715.0
-| **Grapes (Bevy)** | `cargo run --release --example grapes_bevy` | Same grapes model using Bevy's default WGPU renderer for performance comparison | 392.6
-| **Grapes 1000** | `cargo run --release --example grapes_1000` | 1000 grapes instances - stress test for instanced rendering with Vulkan/ash | 351.9
-| **Grapes 1000 (Bevy)** | `cargo run --release --example grapes_1000_bevy` | 1000 grapes instances using Bevy's default WGPU renderer for performance comparison | 73.9
-| **Fluid Sim** | `cargo run --release --example fluid_sim` | Fluid simulation using unified renderer - dynamic mesh updates, multiple pipelines, interactive water physics | 520.1 (manually creating waves constantly throughout the test)
-| **Fluid Sim (Bevy)** | `cargo run --release --example fluid_sim_bevy --features` | Fluid simulation using Bevy's default WGPU renderer with Bevy's full default features for performance comparison | 246.3 (manually creating waves constantly throughout the test)
-| **Aula** | `cargo run --release --example aula` | Classroom scene with desks and chairs - complex multi-textured model, texture array rendering, depth testing | 1330.2 (manually moving and rotating camera constantly throughout the test)
-| **Aula (Bevy)** | `cargo run --release --example aula_bevy` | Classroom scene using Bevy's default renderer - camera controls, GLTF loading, performance comparison | 261.4 (manually moving and rotating camera constantly throughout the test)
-| **Mannequin Animation** | `cargo run --release --example mannequin_animation` | Skinned mesh animation - skeletal animation, joint transforms, GLTF animation playback | 1203.0
-| **Mannequin Animation (Bevy)** | `cargo run --release --example mannequin_animation_bevy` | Same mannequin animation using Bevy's default WGPU renderer for performance comparison | 475.2
-| **Egui** | `cargo run --release --example egui` | Interactive GUI with egui - UI overlays, mouse/keyboard input handling, multiple windows with widgets | 980.0
-| **Egui (Bevy)** | `cargo run --release --example egui_bevy` | Same egui interface using bevy_egui integration for performance comparison | 402.7
-| **GLB Inspector** | `cargo run --release --example inspect_glb assets/<modelname>.glb` | Analyze GLB files - texture formats, materials, mesh data, asset debugging tool |
+| Example | Command | Description |
+|---------|---------|-------------|
+| **Triangle** | `BACKEND=flo\|bevy cargo run --release --example triangle` | Red unlit triangle (scene parity MVP) |
+| **Cube** | `BACKEND=flo\|bevy cargo run --release --example cube` | Rotating lit cube (scene parity MVP) |
+| **Wireframe Cube** | `cargo run --release --example wireframe_cube` | LineList wireframe cube |
+| **Grapes** | `cargo run --release --example grapes` | GLB textured grapes |
+| **Grapes 1000** | `cargo run --release --example grapes_1000` | 1000 grapes instances |
+| **Fluid Sim** | `cargo run --release --example fluid_sim` | Interactive water + custom materials |
+| **Aula** | `cargo run --release --example aula` | Classroom glTF scene |
+| **Mannequin Animation** | `cargo run --release --example mannequin_animation` | Skinned mesh animation |
+| **Egui** | `cargo run --release --example egui` | bevy_egui overlay |
+| **GLB Inspector** | `cargo run --release --example inspect_glb assets/<model>.glb` | GLB debug tool |
+
+Historical Steam Deck FPS numbers lived on the dual `*_bevy` examples; re-benchmark with `BACKEND=flo` vs `BACKEND=bevy` on the unified scenes.
 
 ## Modifying GLSL Shaders
 

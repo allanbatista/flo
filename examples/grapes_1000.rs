@@ -1,104 +1,85 @@
-use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
+use flo::prelude::*;
+use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
+use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 use rand::Rng;
 
-use vulkan_bevy_renderer::{
-    setup_bevy_app,
-    vulkan_renderer_unified::VulkanRenderer,
-    gltf_loader::GltfData,
-    fps_logger::FpsLogger,
-    ash,
-};
-
 fn main() {
-    let mut app = setup_bevy_app();
-    
-    app.add_systems(PostStartup, setup_vulkan_renderer)
-        .add_systems(
-            Update,
-            render_frame.run_if(resource_exists::<VulkanContext>),
-        )
+    App::new()
+        .add_plugins((
+            FloPlugin::default(),
+            WorldSerializationPlugin,
+        ))
+        .add_systems(Startup, setup)
+        .add_systems(Update, (rotate_grapes, log_fps, auto_screenshot))
         .run();
 }
 
-#[derive(Resource)]
-struct VulkanContext(VulkanRenderer);
+#[derive(Component)]
+struct Grapes;
 
-fn setup_vulkan_renderer(
+fn setup(
     mut commands: Commands,
-    windows: Query<(Entity, &RawHandleWrapperHolder, &Window), With<PrimaryWindow>>,
+    asset_server: Res<AssetServer>,
 ) {
-    let (_entity, handle_wrapper, window) = windows.single().expect("Failed to get primary window");
+    println!("Setting up scene with 1000 grapes...");
     
-    println!("Window size: {:?}x{:?}", window.width(), window.height());
-    
-    // Generate random positions for 1000 instances in a larger volume
     let mut rng = rand::thread_rng();
-    let mut instance_positions = Vec::new();
+    
+    // Spawn 1000 grape models at random positions
     for _ in 0..1000 {
-        instance_positions.push([
-            rng.gen_range(-10.0..10.0),
-            rng.gen_range(-7.0..7.0),
-            rng.gen_range(-5.0..5.0),
-        ]);
+        // Keep them close together for a dense cloud
+        let x = rng.gen_range(-1.0..1.0);
+        let y = rng.gen_range(-0.5..0.5);
+        let z = rng.gen_range(-0.5..0.5);
+        
+        commands.spawn((
+            WorldAssetRoot(asset_server.load("red_grapes_wjbgdiz_low.glb#Scene0")),
+            Transform::from_xyz(x, y, z)
+                .with_scale(Vec3::splat(1.0)), // Much larger scale
+            Grapes,
+        ));
     }
-    println!("Generated {} random positions", instance_positions.len());
+    println!("Spawned 1000 grape scenes");
     
-    // Load the GLB file using the consolidated loader
-    let gltf_data = GltfData::load_from_file("assets/red_grapes_wjbgdiz_low.glb")
-        .expect("Failed to load GLB file");
+    // Add a camera positioned to see all the grapes
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 0.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    println!("Camera positioned at (0, 0, 3)");
     
-    let mesh_data = gltf_data.mesh_data;
-    let texture_data = gltf_data.texture_data;
+    // Add strong lighting
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 50000.0,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -45.0_f32.to_radians(), 45.0_f32.to_radians(), 0.0)),
+    ));
     
-    // Use textured renderer if texture data is available
-    let renderer = if let Some(texture_data) = texture_data {
-        println!("Creating instanced textured renderer with {}x{} texture and {} instances", 
-                 texture_data.width, texture_data.height, instance_positions.len());
-        
-        // Save texture to a temporary file for the unified renderer
-        let temp_path = "/tmp/grapes_texture.png";
-        let img: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> = image::ImageBuffer::from_raw(
-            texture_data.width,
-            texture_data.height,
-            texture_data.pixels.clone(),
-        ).expect("Failed to create image buffer");
-        img.save(temp_path).expect("Failed to save texture");
-        
-        VulkanRenderer::new_textured_instanced_with_winding(
-            handle_wrapper,
-            "shaders/mesh_textured_instanced.vert.spv",
-            "shaders/mesh_textured.frag.spv",
-            &mesh_data,
-            Some(temp_path),
-            &instance_positions,
-            Some(ash::vk::FrontFace::CLOCKWISE), // Use clockwise winding for grapes
-        ).expect("Failed to create instanced textured Vulkan renderer")
-    } else {
-        println!("Creating instanced non-textured renderer with {} instances", instance_positions.len());
-        
-        VulkanRenderer::new_textured_instanced_with_winding(
-            handle_wrapper,
-            "shaders/mesh_instanced.vert.spv",
-            "shaders/mesh.frag.spv",
-            &mesh_data,
-            None,
-            &instance_positions,
-            Some(ash::vk::FrontFace::CLOCKWISE), // Use clockwise winding for grapes
-        ).expect("Failed to create instanced Vulkan renderer")
-    };
-    
-    commands.insert_resource(VulkanContext(renderer));
-    println!("Instanced Vulkan renderer created successfully!");
+    // Add ambient light for better visibility
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::WHITE,
+        brightness: 800.0,
+        affects_lightmapped_meshes: false,
+    });
 }
 
-fn render_frame(
-    mut vulkan: ResMut<VulkanContext>,
+fn rotate_grapes(
+    mut query: Query<&mut Transform, With<Grapes>>,
+    time: Res<Time>,
+) {
+    for mut transform in query.iter_mut() {
+        // Rotate at the same speed as the Vulkan renderer (0.5 radians per second)
+        transform.rotation = Quat::from_rotation_y(time.elapsed_secs() * 0.5);
+    }
+}
+
+fn log_fps(
     mut fps_logger: Local<FpsLogger>,
     time: Res<Time>,
 ) {
     fps_logger.update(&time);
-    
-    // Render using true GPU instanced rendering
-    vulkan.0.render_frame_instanced();
 }

@@ -39,7 +39,7 @@ struct WaterMaterial {
     grid_scale: f32,
 };
 
-@group(2) @binding(0) var<uniform> material: WaterMaterial;
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> material: WaterMaterial;
 
 // Lighting functions
 fn diffuse(n: vec3<f32>, l: vec3<f32>, p: f32) -> f32 {

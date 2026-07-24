@@ -25,9 +25,9 @@ for shader in "$SHADER_DIR"/*.vert "$SHADER_DIR"/*.frag; do
         echo "Compiling $(basename "$shader") -> $(basename "$output")"
         
         if [ "$COMPILER" = "glslc" ]; then
-            $COMPILER $COMPILER_ARGS "$shader" -o "$output"
+            $COMPILER $COMPILER_ARGS -Ishaders "$shader" -o "$output"
         else
-            $COMPILER $COMPILER_ARGS "$shader" -o "$output"
+            $COMPILER $COMPILER_ARGS -Ishaders "$shader" -o "$output"
         fi
         
         if [ $? -ne 0 ]; then

@@ -1,90 +1,77 @@
-use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, RawHandleWrapperHolder};
-
-use vulkan_bevy_renderer::{
-    setup_bevy_app,
-    vulkan_renderer_unified::VulkanRenderer,
-    gltf_loader::GltfData,
-    fps_logger::FpsLogger,
-    mesh::Vertex,
-    ash,
-};
+use flo::prelude::*;
+use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
+use flo::fps_logger::FpsLogger;
+use flo::screenshot::auto_screenshot;
 
 fn main() {
-    let mut app = setup_bevy_app();
-    
-    app.add_systems(PostStartup, setup_vulkan_renderer)
-        .add_systems(
-            Update,
-            render_frame.run_if(resource_exists::<VulkanContext>),
-        )
+    App::new()
+        .add_plugins((
+            FloPlugin::default(),
+            WorldSerializationPlugin,
+        ))
+        .add_systems(Startup, setup)
+        .add_systems(Update, (rotate_grapes, log_fps, auto_screenshot))
         .run();
 }
 
-#[derive(Resource)]
-struct VulkanContext {
-    renderer: VulkanRenderer,
-}
+#[derive(Component)]
+struct Grapes;
 
-fn setup_vulkan_renderer(
+fn setup(
     mut commands: Commands,
-    windows: Query<(Entity, &RawHandleWrapperHolder, &Window), With<PrimaryWindow>>,
+    asset_server: Res<AssetServer>,
 ) {
-    let (_entity, handle_wrapper, window) = windows.single().expect("Failed to get primary window");
+    println!("Setting up scene...");
     
-    println!("Window size: {:?}x{:?}", window.width(), window.height());
+    // Spawn the GLB file as a scene
+    commands.spawn((
+        WorldAssetRoot(asset_server.load("red_grapes_wjbgdiz_low.glb#Scene0")),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        Grapes,
+    ));
+    println!("Spawned grapes scene");
     
-    // Load the GLB file using the consolidated loader
-    let gltf_data = GltfData::load_from_file("assets/red_grapes_wjbgdiz_low.glb")
-        .expect("Failed to load GLB file");
+    // Add a camera very close to the grapes
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 0.0, 0.15).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    println!("Camera positioned at (0, 0, 0.15)");
     
-    let mesh_data = gltf_data.mesh_data;
-    let texture_data = gltf_data.texture_data;
+    // Add strong lighting
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 30000.0,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -45.0_f32.to_radians(), 45.0_f32.to_radians(), 0.0)),
+    ));
     
-    // Save texture data to temporary file if available
-    let texture_path = if let Some(ref texture_data) = texture_data {
-        let temp_path = "/tmp/grape_texture.png";
-        
-        // Save texture data as PNG
-        use image::{ImageBuffer, Rgba};
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(
-            texture_data.width,
-            texture_data.height,
-            texture_data.pixels.clone(),
-        ).expect("Failed to create image buffer");
-        
-        img.save(temp_path).expect("Failed to save texture");
-        println!("Saved grape texture to {}", temp_path);
-        temp_path
-    } else {
-        "assets/Stone Wall/Stone_Wall_basecolor.jpg" // Fallback
-    };
-    
-    // Use textured renderer with extracted grape texture
-    println!("Creating textured renderer using unified renderer with grape texture");
-    
-    let renderer = VulkanRenderer::new_textured_with_winding(
-        handle_wrapper,
-        "shaders/mesh_textured.vert.spv",
-        "shaders/mesh_textured.frag.spv",
-        &mesh_data.vertices,
-        &mesh_data.indices,
-        vec![Vertex::get_binding_description()],
-        Vertex::get_attribute_descriptions(),
-        texture_path,
-        1, // Single instance
-        Some(ash::vk::FrontFace::COUNTER_CLOCKWISE), // Use counter-clockwise winding for grapes
-    ).expect("Failed to create textured Vulkan renderer");
-    
-    commands.insert_resource(VulkanContext { renderer });
-    println!("Unified Vulkan renderer created successfully!");
+    // Add additional point light
+    commands.spawn((
+        PointLight {
+            intensity: 2000000.0,
+            range: 100.0,
+            ..default()
+        },
+        Transform::from_xyz(2.0, 5.0, 2.0),
+    ));
 }
 
-fn render_frame(
-    mut vulkan: ResMut<VulkanContext>,
+fn rotate_grapes(
+    mut query: Query<&mut Transform, With<Grapes>>,
+    time: Res<Time>,
+) {
+    for mut transform in query.iter_mut() {
+        // Rotate at the same speed as the Vulkan renderer (0.5 radians per second)
+        transform.rotation = Quat::from_rotation_y(time.elapsed_secs() * 0.5);
+    }
+}
+
+fn log_fps(
     mut fps_logger: Local<FpsLogger>,
     time: Res<Time>,
 ) {
     fps_logger.update(&time);
-    vulkan.renderer.render_frame();
 }
