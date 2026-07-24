@@ -7,6 +7,20 @@ Legenda: **Impacto** = o que quebra/difere num app típico ·
 **Esforço** S (<½ dia) / M (1–2 dias) / L (vários dias) ·
 ✅ coberto · ⚠️ parcial · ❌ ausente
 
+## Progresso da rodada 3 (paridade total) — 2026-07-24
+
+Concluído e validado pelo harness RMSE (`scripts/parity_check.sh`):
+✅ F1 formatos/compressão de textura (BCn/ASTC, não-RGBA8, mips) ·
+✅ F2 assets mutáveis (re-upload/liberação) ·
+✅ F3 tonemapping (TonyMcMapface default + 8 modos, LUT 3D) ·
+✅ F4 frustum culling + RenderLayers + present_mode ·
+✅ F5 (parcial) refactor do shadow pass (push-constant, multi-view) + **CSM
+direcional (2 cascatas)**.
+
+Resta: F5 point-light cube shadows + atlas de spots (habilitados pelo refactor),
+F6 morph targets, F7 campos restantes do StandardMaterial, F8 skybox/IBL,
+F9 multi-câmera/RTT, F10 HDR+pós-fx, F11 fechamento.
+
 ## O que já está coberto
 
 Pipeline forward do `StandardMaterial`: base color / metallic-roughness /
