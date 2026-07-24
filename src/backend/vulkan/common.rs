@@ -1420,6 +1420,7 @@ pub struct PipelineBuilder {
     /// (constant, slope) rasterizer depth bias — shadow passes.
     depth_bias: Option<(f32, f32)>,
     dynamic_viewport: bool,
+    samples: vk::SampleCountFlags,
 }
 
 impl PipelineBuilder {
@@ -1464,7 +1465,14 @@ impl PipelineBuilder {
             color_attachment_count: 1,
             depth_bias: None,
             dynamic_viewport: false,
+            samples: vk::SampleCountFlags::TYPE_1,
         })
+    }
+
+    /// MSAA sample count (must match the render pass attachments).
+    pub fn with_samples(mut self, samples: vk::SampleCountFlags) -> Self {
+        self.samples = samples;
+        self
     }
 
     /// 0 for depth-only passes (shadow maps).
@@ -1610,7 +1618,7 @@ impl PipelineBuilder {
             
             let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
                 .sample_shading_enable(false)
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+                .rasterization_samples(self.samples);
             
             let color_blend_attachment = if self.with_alpha_blending {
                 vk::PipelineColorBlendAttachmentState::default()

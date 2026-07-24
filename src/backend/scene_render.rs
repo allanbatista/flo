@@ -268,14 +268,17 @@ impl FloSceneRenderer {
         window_handle: &RawHandleWrapperHolder,
         width: u32,
         height: u32,
+        msaa_samples: u32,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let kind = resolve_backend(preference)?;
-        println!("flo: engine=flo backend={kind}");
+        // Backends implement 1x and 4x; clamp Bevy's Sample2/Sample8.
+        let samples = if msaa_samples > 1 { 4 } else { 1 };
+        println!("flo: engine=flo backend={kind} msaa={samples}x");
         let backend = match kind {
             BackendKind::Vulkan => {
                 #[cfg(feature = "vulkan")]
                 {
-                    SceneGpu::Vulkan(VulkanScene::new(window_handle, width, height)?)
+                    SceneGpu::Vulkan(VulkanScene::new(window_handle, width, height, samples)?)
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
@@ -286,7 +289,7 @@ impl FloSceneRenderer {
             BackendKind::OpenGl => {
                 #[cfg(feature = "opengl")]
                 {
-                    SceneGpu::OpenGl(OpenGlScene::new(window_handle, width, height)?)
+                    SceneGpu::OpenGl(OpenGlScene::new(window_handle, width, height, samples)?)
                 }
                 #[cfg(not(feature = "opengl"))]
                 {
@@ -375,7 +378,18 @@ pub fn init_flo_scene_renderer(world: &mut World) {
         )
     };
 
-    match FloSceneRenderer::new(config.backend, &handle, width, height) {
+    // Bevy defaults to Msaa::Sample4; honor the camera's setting at startup.
+    let msaa = {
+        let mut q = world.query_filtered::<Option<&Msaa>, With<Camera3d>>();
+        match q.iter(world).next().flatten() {
+            Some(Msaa::Off) => 1,
+            Some(Msaa::Sample2) => 2,
+            Some(Msaa::Sample8) => 8,
+            _ => 4,
+        }
+    };
+
+    match FloSceneRenderer::new(config.backend, &handle, width, height, msaa) {
         Ok(r) => world.insert_non_send(r),
         Err(e) => eprintln!("flo: failed to create scene renderer: {e}"),
     }
@@ -1167,6 +1181,294 @@ impl StreamBuf {
     }
 }
 
+/// Color/depth targets and render passes for the scene (with optional MSAA
+/// resolve) plus a 1-sample UI pass for egui.
+#[cfg(feature = "vulkan")]
+struct SceneTargets {
+    samples: vk::SampleCountFlags,
+    main_pass: vk::RenderPass,
+    ui_pass: vk::RenderPass,
+    msaa_color: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    depth: (vk::Image, vk::DeviceMemory, vk::ImageView),
+    main_fbs: Vec<vk::Framebuffer>,
+    ui_fbs: Vec<vk::Framebuffer>,
+}
+
+#[cfg(feature = "vulkan")]
+fn create_target_image(
+    core: &VulkanCore,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    samples: vk::SampleCountFlags,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), Box<dyn std::error::Error>> {
+    let device = &core.device;
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .format(format)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .samples(samples);
+    let image = unsafe { device.create_image(&info, None)? };
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(find_memory_type(
+            &core.instance,
+            core.physical_device,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?);
+    let memory = unsafe { device.allocate_memory(&alloc, None)? };
+    unsafe { device.bind_image_memory(image, memory, 0)? };
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = unsafe { device.create_image_view(&view_info, None)? };
+    Ok((image, memory, view))
+}
+
+#[cfg(feature = "vulkan")]
+impl SceneTargets {
+    fn new(core: &VulkanCore, samples_u32: u32) -> Result<Self, Box<dyn std::error::Error>> {
+        let device = &core.device;
+        let samples = if samples_u32 > 1 {
+            vk::SampleCountFlags::TYPE_4
+        } else {
+            vk::SampleCountFlags::TYPE_1
+        };
+        let color_fmt = core.swapchain_format;
+        let msaa = samples != vk::SampleCountFlags::TYPE_1;
+
+        // Main pass: MSAA color+depth with resolve to swapchain, or direct.
+        let mut attachments = vec![
+            vk::AttachmentDescription::default()
+                .format(color_fmt)
+                .samples(samples)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(if msaa {
+                    vk::AttachmentStoreOp::DONT_CARE
+                } else {
+                    vk::AttachmentStoreOp::STORE
+                })
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(if msaa {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::PRESENT_SRC_KHR
+                }),
+            vk::AttachmentDescription::default()
+                .format(vk::Format::D32_SFLOAT)
+                .samples(samples)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        if msaa {
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(color_fmt)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            );
+        }
+        let color_ref = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let depth_ref = vk::AttachmentReference::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let resolve_ref = [vk::AttachmentReference::default()
+            .attachment(2)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let mut subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_ref)
+            .depth_stencil_attachment(&depth_ref);
+        if msaa {
+            subpass = subpass.resolve_attachments(&resolve_ref);
+        }
+        let deps = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )];
+        let subpasses = [subpass];
+        let rp_info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&deps);
+        let main_pass = unsafe { device.create_render_pass(&rp_info, None)? };
+
+        // UI pass: load the resolved swapchain image, paint egui, keep present.
+        let ui_attachments = [vk::AttachmentDescription::default()
+            .format(color_fmt)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+        let ui_color_ref = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let ui_subpass = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&ui_color_ref)];
+        let ui_deps = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+        let ui_rp_info = vk::RenderPassCreateInfo::default()
+            .attachments(&ui_attachments)
+            .subpasses(&ui_subpass)
+            .dependencies(&ui_deps);
+        let ui_pass = unsafe { device.create_render_pass(&ui_rp_info, None)? };
+
+        let mut targets = Self {
+            samples,
+            main_pass,
+            ui_pass,
+            msaa_color: None,
+            depth: (vk::Image::null(), vk::DeviceMemory::null(), vk::ImageView::null()),
+            main_fbs: Vec::new(),
+            ui_fbs: Vec::new(),
+        };
+        targets.create_sized(core)?;
+        Ok(targets)
+    }
+
+    /// (Re)create the swapchain-sized images and framebuffers.
+    fn create_sized(&mut self, core: &VulkanCore) -> Result<(), Box<dyn std::error::Error>> {
+        let device = &core.device;
+        let extent = core.swapchain_extent;
+        let msaa = self.samples != vk::SampleCountFlags::TYPE_1;
+
+        self.depth = create_target_image(
+            core,
+            vk::Format::D32_SFLOAT,
+            extent,
+            self.samples,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::ImageAspectFlags::DEPTH,
+        )?;
+        self.msaa_color = if msaa {
+            Some(create_target_image(
+                core,
+                core.swapchain_format,
+                extent,
+                self.samples,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+                vk::ImageAspectFlags::COLOR,
+            )?)
+        } else {
+            None
+        };
+
+        for &sc_view in &core.swapchain_image_views {
+            let views: Vec<vk::ImageView> = match &self.msaa_color {
+                Some((_, _, msaa_view)) => vec![*msaa_view, self.depth.2, sc_view],
+                None => vec![sc_view, self.depth.2],
+            };
+            let fb = unsafe {
+                device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(self.main_pass)
+                        .attachments(&views)
+                        .width(extent.width)
+                        .height(extent.height)
+                        .layers(1),
+                    None,
+                )?
+            };
+            self.main_fbs.push(fb);
+            let ui_views = [sc_view];
+            let ui_fb = unsafe {
+                device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(self.ui_pass)
+                        .attachments(&ui_views)
+                        .width(extent.width)
+                        .height(extent.height)
+                        .layers(1),
+                    None,
+                )?
+            };
+            self.ui_fbs.push(ui_fb);
+        }
+        Ok(())
+    }
+
+    fn destroy_sized(&mut self, device: &ash::Device) {
+        unsafe {
+            for fb in self.main_fbs.drain(..) {
+                device.destroy_framebuffer(fb, None);
+            }
+            for fb in self.ui_fbs.drain(..) {
+                device.destroy_framebuffer(fb, None);
+            }
+            if self.depth.2 != vk::ImageView::null() {
+                device.destroy_image_view(self.depth.2, None);
+                device.destroy_image(self.depth.0, None);
+                device.free_memory(self.depth.1, None);
+            }
+            if let Some((img, mem, view)) = self.msaa_color.take() {
+                device.destroy_image_view(view, None);
+                device.destroy_image(img, None);
+                device.free_memory(mem, None);
+            }
+        }
+    }
+
+    fn recreate(&mut self, core: &VulkanCore) -> Result<(), Box<dyn std::error::Error>> {
+        self.destroy_sized(&core.device);
+        self.create_sized(core)
+    }
+}
+
 /// Directional shadow map resources (depth-only pass).
 #[cfg(feature = "vulkan")]
 struct VulkanShadow {
@@ -1384,6 +1686,7 @@ impl VulkanShadow {
 #[cfg(feature = "vulkan")]
 struct VulkanScene {
     core: VulkanCore,
+    targets: SceneTargets,
     shadow: VulkanShadow,
     // (pipeline, layout) variants: [opaque|blend] x [cull|nocull] + lines
     pipe_tri: [(vk::Pipeline, vk::PipelineLayout); 4],
@@ -1452,15 +1755,18 @@ impl VulkanScene {
         window_handle: &RawHandleWrapperHolder,
         width: u32,
         height: u32,
+        samples: u32,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Scene owns its color/depth targets (MSAA); core depth is unused.
         let core = VulkanCore::new_with_extent(
             window_handle,
-            true,
+            false,
             vk::Extent2D {
                 width: width.max(1),
                 height: height.max(1),
             },
         )?;
+        let targets = SceneTargets::new(&core, samples)?;
 
         // Set 0: frame UBO + shadow map. Set 1: material textures.
         let frame_bindings = vec![
@@ -1505,8 +1811,9 @@ impl VulkanScene {
                 SCENE_VERT_SPV.to_vec(),
                 SCENE_FRAG_SPV.to_vec(),
                 core.swapchain_extent,
-                core.render_pass,
+                targets.main_pass,
             )?
+            .with_samples(targets.samples)
             .with_vertex_input(vertex_bindings.clone(), vertex_attrs.clone())
             .with_push_constants(vec![push])
             .with_descriptor_sets(vec![frame_set_layout, material_set_layout])
@@ -1539,8 +1846,9 @@ impl VulkanScene {
             SCENE_VERT_SPV.to_vec(),
             SCENE_FRAG_SPV.to_vec(),
             core.swapchain_extent,
-            core.render_pass,
+            targets.main_pass,
         )?
+        .with_samples(targets.samples)
         .with_vertex_input(vertex_bindings.clone(), vertex_attrs.clone())
         .with_push_constants(vec![push])
         .with_descriptor_sets(vec![frame_set_layout, material_set_layout])
@@ -1629,6 +1937,7 @@ impl VulkanScene {
 
         Ok(Self {
             core,
+            targets,
             shadow,
             pipe_tri,
             pipe_line,
@@ -1768,7 +2077,11 @@ impl VulkanScene {
             && (want.width != self.core.swapchain_extent.width
                 || want.height != self.core.swapchain_extent.height)
         {
-            if let Err(e) = self.core.recreate_swapchain(want) {
+            if let Err(e) = self
+                .core
+                .recreate_swapchain(want)
+                .and_then(|_| self.targets.recreate(&self.core))
+            {
                 eprintln!("flo vulkan resize: {e}");
                 return;
             }
@@ -1848,7 +2161,7 @@ impl VulkanScene {
                     &self.core.instance,
                     self.core.physical_device,
                     self.core.device.clone(),
-                    self.core.render_pass,
+                    self.targets.ui_pass,
                     egui_ash_renderer::Options {
                         in_flight_frames: MAX_FRAMES_IN_FLIGHT,
                         srgb_framebuffer: true,
@@ -1887,7 +2200,7 @@ impl VulkanScene {
         }
 
         let cb = self.core.command_buffers[image_index as usize];
-        let fb = self.core.framebuffers[image_index as usize];
+        let fb = self.targets.main_fbs[image_index as usize];
 
         unsafe {
             let begin_info = vk::CommandBufferBeginInfo::default();
@@ -1982,9 +2295,11 @@ impl VulkanScene {
                         stencil: STENCIL_CLEAR_VALUE,
                     },
                 },
+                // resolve attachment (loadOp DONT_CARE, value ignored)
+                vk::ClearValue::default(),
             ];
             let rp_info = vk::RenderPassBeginInfo::default()
-                .render_pass(self.core.render_pass)
+                .render_pass(self.targets.main_pass)
                 .framebuffer(fb)
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
@@ -2086,7 +2401,20 @@ impl VulkanScene {
                     .cmd_draw_indexed(cb, i_count, inst_count, i_first, 0, 0);
             }
 
+            self.core.device.cmd_end_render_pass(cb);
+
+            // egui in a 1-sample pass over the resolved swapchain image.
             if let (Some(ep), Some(r)) = (&frame.egui, &mut self.egui) {
+                let ui_info = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.targets.ui_pass)
+                    .framebuffer(self.targets.ui_fbs[image_index as usize])
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: self.core.swapchain_extent,
+                    });
+                self.core
+                    .device
+                    .cmd_begin_render_pass(cb, &ui_info, vk::SubpassContents::INLINE);
                 if let Err(e) = r.cmd_draw(
                     cb,
                     self.core.swapchain_extent,
@@ -2095,6 +2423,7 @@ impl VulkanScene {
                 ) {
                     eprintln!("flo vulkan egui draw: {e}");
                 }
+                self.core.device.cmd_end_render_pass(cb);
                 if !ep.delta.free.is_empty() {
                     if let Err(e) = r.free_textures(&ep.delta.free) {
                         eprintln!("flo vulkan egui free: {e}");
@@ -2102,7 +2431,6 @@ impl VulkanScene {
                 }
             }
 
-            self.core.device.cmd_end_render_pass(cb);
             self.core.device.end_command_buffer(cb).expect("end cb");
         }
 
@@ -2151,6 +2479,69 @@ struct GlUniforms {
     flags_mode: Option<glow::UniformLocation>,
 }
 
+/// MSAA color+depth renderbuffers resolved to the default framebuffer.
+#[cfg(feature = "opengl")]
+struct GlMsaaTarget {
+    fbo: glow::Framebuffer,
+    color: glow::Renderbuffer,
+    depth: glow::Renderbuffer,
+}
+
+#[cfg(feature = "opengl")]
+impl GlMsaaTarget {
+    unsafe fn new(
+        gl: &glow::Context,
+        samples: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<Self, String> {
+        let color = gl.create_renderbuffer().map_err(|e| e.to_string())?;
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(color));
+        gl.renderbuffer_storage_multisample(
+            glow::RENDERBUFFER,
+            samples,
+            glow::SRGB8_ALPHA8,
+            width,
+            height,
+        );
+        let depth = gl.create_renderbuffer().map_err(|e| e.to_string())?;
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
+        gl.renderbuffer_storage_multisample(
+            glow::RENDERBUFFER,
+            samples,
+            glow::DEPTH_COMPONENT32F,
+            width,
+            height,
+        );
+        let fbo = gl.create_framebuffer().map_err(|e| e.to_string())?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::RENDERBUFFER,
+            Some(color),
+        );
+        gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::DEPTH_ATTACHMENT,
+            glow::RENDERBUFFER,
+            Some(depth),
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err(format!("MSAA FBO incomplete: 0x{status:x}"));
+        }
+        Ok(Self { fbo, color, depth })
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_renderbuffer(self.color);
+        gl.delete_renderbuffer(self.depth);
+    }
+}
+
 #[cfg(feature = "opengl")]
 struct OpenGlScene {
     ctx: super::opengl::context::GlContext,
@@ -2158,6 +2549,8 @@ struct OpenGlScene {
     shadow_program: glow::Program,
     shadow_fbo: glow::Framebuffer,
     shadow_tex: glow::Texture,
+    samples: u32,
+    msaa: Option<GlMsaaTarget>,
     uniforms: GlUniforms,
     ubo: glow::Buffer,
     instance_vbo: glow::Buffer,
@@ -2214,8 +2607,16 @@ impl OpenGlScene {
         window_handle: &RawHandleWrapperHolder,
         width: u32,
         height: u32,
+        samples: u32,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let ctx = create_context(window_handle, width, height)?;
+        let msaa = if samples > 1 {
+            Some(unsafe {
+                GlMsaaTarget::new(&ctx.gl, samples as i32, width.max(1) as i32, height.max(1) as i32)?
+            })
+        } else {
+            None
+        };
         let program = unsafe {
             super::opengl::shader::compile_program(
                 &ctx.gl,
@@ -2370,6 +2771,8 @@ impl OpenGlScene {
             shadow_program,
             shadow_fbo,
             shadow_tex,
+            samples,
+            msaa,
             uniforms,
             ubo,
             instance_vbo,
@@ -2458,6 +2861,22 @@ impl OpenGlScene {
             self.ctx.resize(frame.viewport.0, frame.viewport.1);
             self.width = frame.viewport.0;
             self.height = frame.viewport.1;
+            if self.samples > 1 {
+                unsafe {
+                    if let Some(old) = self.msaa.take() {
+                        old.destroy(&self.ctx.gl);
+                    }
+                    match GlMsaaTarget::new(
+                        &self.ctx.gl,
+                        self.samples as i32,
+                        self.width as i32,
+                        self.height as i32,
+                    ) {
+                        Ok(t) => self.msaa = Some(t),
+                        Err(e) => eprintln!("flo gl msaa resize: {e}"),
+                    }
+                }
+            }
         }
         for g in &frame.groups {
             if let GroupSource::Static { mesh, .. } = &g.source {
@@ -2559,6 +2978,10 @@ impl OpenGlScene {
                 gl.depth_func(glow::GEQUAL);
             }
 
+            // Scene pass target: MSAA FBO (resolved later) or default fb.
+            if let Some(msaa) = &self.msaa {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(msaa.fbo));
+            }
             gl.viewport(0, 0, self.width as i32, self.height as i32);
             let c = frame.clear_color;
             gl.clear_color(c[0], c[1], c[2], c[3]);
@@ -2691,6 +3114,25 @@ impl OpenGlScene {
                 }
             }
             gl.bind_vertex_array(None);
+
+            // Resolve MSAA into the default framebuffer.
+            if let Some(msaa) = &self.msaa {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(msaa.fbo));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            }
 
             // egui on top of the 3D scene.
             if let Some(ep) = &frame.egui {
